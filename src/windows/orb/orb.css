@@ -1,0 +1,746 @@
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body, #root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/*
+ * Dynamic Zero-Drift Canvas Mapping:
+ * - Normal compact state: 96 x 96 -> cloud anchor sits at (24, 24), center (48, 48)
+ * - Guide expanded state: 180 x 130 (extraW=84, extraH=34):
+ *     - side-right: Rust shifts win_x by -84, win_y by -34 -> cloud anchor sits at (108, 58) => exact same screen center!
+ *     - side-left : Rust shifts win_x by  0,  win_y by -34 -> cloud anchor sits at (24, 58)  => exact same screen center!
+ */
+.orb-viewport {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  overflow: hidden;
+  background: transparent;
+}
+
+.orb-viewport.guide-expanded {
+  width: 180px;
+  height: 130px;
+}
+
+/* ======================================================================
+   GLASS-GLAZED CLOUD MOCHI + CHIN-REST (A) + COZY NAP + MANGA BUBBLES
+   ====================================================================== */
+.mochi-anchor {
+  position: absolute;
+  left: 24px;
+  top: 24px;
+  width: 48px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+
+  /* Day palette (Style A: Glass-Glazed Cloud) */
+  --body-top: #ffffff;
+  --body-mid: #f7fbff;
+  --body-bot: #d8e9fc;
+  --body-stroke: rgba(138, 173, 218, 0.68);
+  --inner-rim: rgba(255, 255, 255, 0.96);
+  --paw-top: #ffffff;
+  --paw-bot: #d4e8fc;
+  --paw-shadow: rgba(59, 108, 168, 0.22);
+  --eye-fill: #24304a;
+  --eye-glint: #ffffff;
+  --eye-glint2: #bae6fd;
+  --cheek-color: #fb7185;
+  --mouth-stroke: #3b4b6b;
+  --cloud-shadow: drop-shadow(0 3px 5px rgba(15, 41, 74, 0.14));
+  --done-sparkle: #f59e0b;
+  --done-sparkle-2: #10b981;
+  --z-color: #2563eb;
+  --ripple-color: rgba(16, 185, 129, 0.72);
+
+  /* Shared Manga Bubble palette (Day) */
+  --bubble-top: #ffffff;
+  --bubble-bot: #eef7ff;
+  --bubble-stroke: #3b82f6;
+  --bubble-text: #0f4c81;
+  --bubble-shadow: drop-shadow(0 2px 4px rgba(15, 41, 74, 0.15));
+  --guide-close-bg: rgba(59, 130, 246, 0.11);
+  --guide-close-hover: rgba(59, 130, 246, 0.22);
+}
+
+.orb-viewport.guide-expanded.side-right .mochi-anchor {
+  left: 108px;
+  top: 58px;
+}
+
+.orb-viewport.guide-expanded.side-left .mochi-anchor {
+  left: 24px;
+  top: 58px;
+}
+
+/* Night palette: Moonlit lavender-mist glass cloud + clean crisp micro-shadow */
+body.theme-dark .mochi-anchor {
+  --body-top: #e8e2ff;
+  --body-mid: #b9adf0;
+  --body-bot: #7668ba;
+  --body-stroke: rgba(132, 114, 210, 0.66);
+  --inner-rim: rgba(255, 255, 255, 0.68);
+  --paw-top: #f1ecff;
+  --paw-bot: #8a7ad0;
+  --paw-shadow: rgba(24, 16, 62, 0.34);
+  --eye-fill: #1b143b;
+  --eye-glint: #ffffff;
+  --eye-glint2: #7dd3fc;
+  --cheek-color: #fb7185;
+  --mouth-stroke: #261d4f;
+  --cloud-shadow: drop-shadow(0 3px 5px rgba(24, 18, 56, 0.18));
+  --done-sparkle: #fde047;
+  --done-sparkle-2: #5eead4;
+  --z-color: #ddd6fe;
+  --ripple-color: rgba(94, 234, 212, 0.78);
+
+  /* Shared Manga Bubble palette (Night) */
+  --bubble-top: #3e3474;
+  --bubble-bot: #26204e;
+  --bubble-stroke: #c4b5fd;
+  --bubble-text: #f8fafc;
+  --bubble-shadow: drop-shadow(0 2px 4px rgba(15, 12, 42, 0.22));
+  --guide-close-bg: rgba(196, 181, 253, 0.16);
+  --guide-close-hover: rgba(196, 181, 253, 0.3);
+}
+
+/* Clean all-done state (Day) */
+.mochi-anchor.all-done {
+  --body-top: #ffffff;
+  --body-mid: #f7fefb;
+  --body-bot: #d4f5e5;
+  --body-stroke: rgba(52, 211, 153, 0.64);
+  --paw-top: #ffffff;
+  --paw-bot: #c8f3df;
+  --paw-shadow: rgba(13, 120, 108, 0.2);
+  --mouth-stroke: #0d9488;
+  --cheek-color: #fb923c;
+  --cloud-shadow: drop-shadow(0 3px 5px rgba(13, 120, 108, 0.15));
+}
+
+/* Clean all-done state (Night) */
+body.theme-dark .mochi-anchor.all-done {
+  --body-top: #d8fcf1;
+  --body-mid: #8fe2cf;
+  --body-bot: #479999;
+  --body-stroke: rgba(68, 178, 168, 0.72);
+  --paw-top: #e2fdf5;
+  --paw-bot: #5bb5ae;
+  --paw-shadow: rgba(10, 48, 54, 0.32);
+  --mouth-stroke: #114447;
+  --eye-fill: #0f363a;
+  --cheek-color: #fb7185;
+  --cloud-shadow: drop-shadow(0 3px 5px rgba(10, 48, 54, 0.18));
+}
+
+.peek-carrier {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform calc(340ms * var(--motion-scale)) var(--ease-spring);
+  will-change: transform;
+}
+
+/* Cozy Edge Nap tuck against monitor physical edge */
+.mochi-anchor.side-right.is-napping .peek-carrier {
+  transform: translateX(25px) rotate(10deg) scale(0.98, 0.95);
+}
+
+.mochi-anchor.side-left.is-napping .peek-carrier {
+  transform: translateX(-25px) rotate(-10deg) scale(0.98, 0.95);
+}
+
+.mochi-hit {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: grab;
+  outline: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mochi-hit:active,
+.mochi-anchor.is-dragging .mochi-hit {
+  cursor: grabbing;
+}
+
+.mochi-jelly {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  transform-origin: center 72%;
+  animation: mochiBreathe 4.4s ease-in-out infinite;
+  transition: transform calc(240ms * var(--motion-scale)) var(--ease-spring);
+}
+
+/* Gentle companion tilt sway while card is open */
+.mochi-anchor.side-right.is-open .mochi-jelly {
+  animation: chinRestSwayRight 4.0s ease-in-out infinite;
+}
+
+.mochi-anchor.side-left.is-open .mochi-jelly {
+  animation: chinRestSwayLeft 4.0s ease-in-out infinite;
+}
+
+.mochi-anchor.is-hovered:not(.is-dragging) .mochi-jelly {
+  animation-play-state: paused;
+  transform: translateY(-1.5px) scale(1.06, 1.04);
+}
+
+.mochi-anchor.is-dragging .mochi-jelly {
+  animation-play-state: paused;
+  transform: scale(1.07, 1.03);
+}
+
+.mochi-hit:active .mochi-jelly {
+  transform: scale(0.95, 0.92);
+}
+
+.mochi-anchor.is-napping .mochi-jelly {
+  animation: napBreathe 3.8s ease-in-out infinite;
+}
+
+.mochi-svg {
+  width: 48px;
+  height: 48px;
+  overflow: visible;
+  filter: var(--cloud-shadow);
+  transition: filter 320ms ease;
+}
+
+/* Celebration ripple (single smooth GPU-composited wave) */
+.mochi-ripple {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  pointer-events: none;
+  border: 1.85px solid var(--ripple-color);
+  opacity: 0;
+  will-change: transform, opacity;
+  backface-visibility: hidden;
+}
+
+.mochi-ripple.pop {
+  animation: mochiRippleOut calc(520ms * var(--motion-scale)) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Face & expressions */
+.face-group {
+  transition:
+    transform calc(300ms * var(--motion-scale)) var(--ease-spring),
+    opacity 200ms ease;
+}
+
+/* Open card: gently turn face toward the open card */
+.mochi-anchor.side-right.is-open .face-group {
+  transform: translate(-3.0px, -0.8px);
+}
+
+.mochi-anchor.side-left.is-open .face-group {
+  transform: translate(3.0px, -0.8px);
+}
+
+/* Napping: shift face inward cleanly inside screen */
+.mochi-anchor.side-right.is-napping .face-group {
+  transform: translate(-5.5px, 1px);
+}
+
+.mochi-anchor.side-left.is-napping .face-group {
+  transform: translate(5.5px, 1px);
+}
+
+.eye-glance {
+  transition: transform calc(280ms * var(--motion-scale)) var(--ease-spring);
+}
+
+.mochi-anchor.side-right.is-open .eye-glance {
+  transform: translate(-1.15px, -0.25px);
+}
+
+.mochi-anchor.side-left.is-open .eye-glance {
+  transform: translate(1.15px, -0.25px);
+}
+
+.eye-track {
+  transition: transform 140ms ease-out;
+}
+
+.cheek-el {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform calc(280ms * var(--motion-scale)) var(--ease-spring);
+}
+
+.mochi-anchor.is-open .cheek-el {
+  transform: translateY(-0.6px) scale(1.12, 0.92);
+}
+
+.eye-normal {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: softBlink 4.6s ease-in-out infinite;
+}
+
+.eye-happy,
+.eye-sleep,
+.mouth-happy,
+.mouth-sleep {
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: opacity 220ms ease, transform 280ms var(--ease-spring);
+}
+
+.mochi-anchor.all-done .eye-normal { opacity: 0; animation: none; }
+.mochi-anchor.all-done .eye-happy { opacity: 1; }
+.mochi-anchor.all-done .mouth-normal { opacity: 0; }
+.mochi-anchor.all-done .mouth-happy { opacity: 1; }
+
+.mochi-anchor.is-napping .eye-normal,
+.mochi-anchor.is-napping .eye-happy { opacity: 0; animation: none; }
+.mochi-anchor.is-napping .eye-sleep { opacity: 1; }
+.mochi-anchor.is-napping .mouth-normal,
+.mochi-anchor.is-napping .mouth-happy { opacity: 0; }
+.mochi-anchor.is-napping .mouth-sleep { opacity: 1; }
+
+/* Variant A: Sculpted Symmetrical 3D Chin-Rest Paws */
+.paws-layer {
+  opacity: 0;
+  pointer-events: none;
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  transform: translateY(5.5px) scale(0.84);
+  transition:
+    opacity 220ms ease,
+    transform calc(340ms * var(--motion-scale)) var(--ease-spring);
+}
+
+.mochi-anchor.is-open .paws-layer {
+  opacity: 1;
+  transform: translateY(0px) scale(1);
+}
+
+.paw-l,
+.paw-r {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: transform calc(240ms * var(--motion-scale)) var(--ease-spring);
+}
+
+.mochi-anchor.is-open.is-hovered .paw-l {
+  transform: translateY(-1.2px) rotate(-6deg);
+}
+
+.mochi-anchor.is-open.is-hovered .paw-r {
+  transform: translateY(-1.2px) rotate(6deg);
+}
+
+/* All-done mini 4-point sparkles */
+.done-sparkles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transform: scale(0.75);
+  transition: opacity 300ms ease, transform 340ms var(--ease-spring);
+}
+
+.mochi-anchor.all-done .done-sparkles {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.sp {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  color: var(--done-sparkle);
+  animation: twinkle 2.4s ease-in-out infinite;
+}
+.sp.s1 { top: 2px; left: 2px; }
+.sp.s2 { bottom: 6px; left: -1px; width: 7px; height: 7px; color: var(--done-sparkle-2); animation-delay: 0.9s; }
+.sp.s3 { top: 4px; right: 2px; width: 6.5px; height: 6.5px; color: var(--done-sparkle-2); animation-delay: 1.5s; }
+
+.mochi-anchor.side-right.is-napping .sp.s3 { opacity: 0; }
+.mochi-anchor.side-left.is-napping .sp.s1,
+.mochi-anchor.side-left.is-napping .sp.s2 { opacity: 0; }
+
+/* ======================================================================
+   COMPACT SINGLE-SVG MANGA BUBBLE (Pending Count / Open-Hover Close ×)
+   ====================================================================== */
+.manga-bubble {
+  position: absolute;
+  top: -7.5px;
+  left: -8.5px;
+  width: 28px;
+  height: 22.67px;
+  pointer-events: none;
+  z-index: 15;
+  transform-origin: 84% 88%;
+  will-change: transform;
+  transition:
+    transform calc(320ms * var(--motion-scale)) var(--ease-spring),
+    opacity 200ms ease;
+}
+
+.mochi-anchor.side-left .manga-bubble {
+  left: auto;
+  right: -8.5px;
+  transform-origin: 16% 88%;
+}
+
+.mochi-anchor.side-right.is-napping .manga-bubble {
+  transform: translate(-3px, -0.5px) rotate(-10deg);
+}
+
+.mochi-anchor.side-left.is-napping .manga-bubble {
+  transform: translate(3px, -0.5px) rotate(10deg);
+}
+
+.manga-bubble-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  will-change: transform;
+}
+
+.mochi-anchor.is-napping .manga-bubble-inner {
+  animation: thoughtFloat 3.4s ease-in-out infinite;
+}
+
+.manga-bubble-inner.bump {
+  animation: bubbleBump calc(340ms * var(--motion-scale)) var(--ease-spring);
+}
+
+.mochi-anchor.hide-compact-bubble .manga-bubble {
+  opacity: 0;
+  transform: scale(0.32) !important;
+}
+
+.manga-bubble.is-overdue {
+  --bubble-top: #ef4444;
+  --bubble-bot: #dc2626;
+  --bubble-stroke: #ffffff;
+  --bubble-text: #ffffff;
+  --bubble-shadow: drop-shadow(0 2px 6px rgba(220, 38, 38, 0.45));
+}
+
+body.theme-dark .manga-bubble.is-overdue {
+  --bubble-top: #f87171;
+  --bubble-bot: #dc2626;
+  --bubble-stroke: #1e1b38;
+  --bubble-text: #ffffff;
+  --bubble-shadow: drop-shadow(0 2px 8px rgba(248, 113, 113, 0.48));
+}
+
+.orb-error-badge {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(185, 28, 28, 0.45);
+  pointer-events: none;
+  z-index: 20;
+}
+
+.mochi-anchor.side-left .orb-error-badge {
+  left: auto;
+  right: -2px;
+}
+
+body.theme-dark .orb-error-badge {
+  background: #f87171;
+  color: #450a0a;
+  border-color: #1e1b38;
+}
+
+.unified-bubble-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  filter: var(--bubble-shadow);
+}
+
+.bubble-shapes-flip {
+  transform-origin: 21px 17px;
+}
+
+.mochi-anchor.side-left .bubble-shapes-flip {
+  transform: scaleX(-1);
+}
+
+.shape-speech,
+.shape-thought {
+  transform-origin: 19px 12.2px;
+  transition:
+    opacity 220ms ease,
+    transform calc(280ms * var(--motion-scale)) var(--ease-spring);
+}
+
+.shape-speech { opacity: 1; transform: scale(1); }
+.shape-thought { opacity: 0; transform: scale(0.78); }
+
+.mochi-anchor.is-napping .shape-speech { opacity: 0; transform: scale(0.78); }
+.mochi-anchor.is-napping .shape-thought { opacity: 1; transform: scale(1); }
+
+.bubble-digits-pos {
+  transform: translate(19px, 12.2px);
+  color: var(--bubble-text);
+}
+
+.mochi-anchor.side-left .bubble-digits-pos {
+  transform: translate(23px, 12.2px);
+}
+
+/* ======================================================================
+   WIDE MANGA FIRST-TIME GUIDE BUBBLE ("点击开始记录~" / "点击收起卡片~")
+   ====================================================================== */
+.guide-bubble {
+  position: absolute;
+  bottom: calc(100% + 1px);
+  right: -2px;
+  z-index: 22;
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(6px) scale(0.72);
+  transform-origin: calc(100% - 26px) bottom;
+  transition:
+    opacity 220ms ease,
+    transform calc(340ms * var(--motion-scale)) var(--ease-spring);
+}
+
+.mochi-anchor.side-left .guide-bubble {
+  right: auto;
+  left: -2px;
+  transform-origin: 26px bottom;
+}
+
+.mochi-anchor.has-guide .guide-bubble {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+.mochi-anchor:not(.has-guide) .guide-bubble {
+  pointer-events: none;
+}
+
+.guide-float {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 6px 0 11px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--bubble-top) 0%, var(--bubble-bot) 100%);
+  border: 1.55px solid var(--bubble-stroke);
+  color: var(--bubble-text);
+  filter: var(--bubble-shadow);
+  white-space: nowrap;
+  animation: guideFloat 2.8s ease-in-out infinite;
+}
+
+.guide-tail {
+  position: absolute;
+  bottom: -7.2px;
+  right: 19px; /* 19 + 7 = 26px from bubble right = exact cloud crown center (24 + 2) */
+  width: 14px;
+  height: 8px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.mochi-anchor.side-left .guide-tail {
+  right: auto;
+  left: 19px;
+}
+
+.guide-text {
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  user-select: none;
+  line-height: 1;
+}
+
+.guide-close-btn {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  border: none;
+  background: var(--guide-close-bg);
+  color: var(--bubble-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms ease, transform 180ms var(--ease-spring);
+}
+
+.guide-close-btn:hover {
+  background: var(--guide-close-hover);
+  transform: scale(1.1);
+}
+
+.guide-close-btn:active {
+  transform: scale(0.92);
+}
+
+.guide-close-btn svg {
+  width: 9px;
+  height: 9px;
+  display: block;
+}
+
+/* Cozy floating zzz bubbles */
+.zzz-wrap {
+  position: absolute;
+  top: -4px;
+  left: 22px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 280ms ease;
+  z-index: 12;
+}
+
+.mochi-anchor.side-left .zzz-wrap {
+  left: auto;
+  right: 22px;
+}
+
+.mochi-anchor.is-napping .zzz-wrap {
+  opacity: 1;
+}
+
+.z-char {
+  position: absolute;
+  font-size: 8.5px;
+  font-weight: 800;
+  font-style: italic;
+  color: var(--z-color);
+  text-shadow: 0 1px 4px rgba(255, 255, 255, 0.92);
+  opacity: 0;
+  animation: floatZRight 2.7s ease-out infinite;
+}
+
+.mochi-anchor.side-left .z-char {
+  animation-name: floatZLeft;
+}
+
+body.theme-dark .z-char {
+  text-shadow: 0 0 6px rgba(167, 139, 250, 0.8);
+}
+
+.z-char.z2 {
+  font-size: 7px;
+  animation-delay: 1.25s;
+}
+
+@keyframes mochiBreathe {
+  0%, 100% { transform: translateY(0) scale(1, 1); }
+  50% { transform: translateY(-1.5px) scale(1.022, 0.982); }
+}
+
+@keyframes chinRestSwayRight {
+  0%, 100% { transform: rotate(-4deg) translateY(0); }
+  50% { transform: rotate(-6.5deg) translateY(-1.2px); }
+}
+
+@keyframes chinRestSwayLeft {
+  0%, 100% { transform: rotate(4deg) translateY(0); }
+  50% { transform: rotate(6.5deg) translateY(-1.2px); }
+}
+
+@keyframes napBreathe {
+  0%, 100% { transform: scale(1, 1); }
+  50% { transform: scale(1.045, 0.955); }
+}
+
+@keyframes guideFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2.2px); }
+}
+
+@keyframes thoughtFloat {
+  0%, 100% { transform: translateY(0px); }
+  50% { transform: translateY(-1.6px); }
+}
+
+@keyframes bubbleBump {
+  0% { transform: scale(1); }
+  40% { transform: scale(1.22) translateY(-1.5px); }
+  100% { transform: scale(1); }
+}
+
+@keyframes softBlink {
+  0%, 45%, 49%, 100% { transform: scaleY(1); }
+  47% { transform: scaleY(0.1); }
+}
+
+@keyframes twinkle {
+  0%, 100% { transform: scale(0.65) rotate(0deg); opacity: 0.45; }
+  50% { transform: scale(1.12) rotate(18deg); opacity: 1; }
+}
+
+@keyframes floatZRight {
+  0% { transform: translate(0, 3px) scale(0.65); opacity: 0; }
+  25% { opacity: 0.95; }
+  100% { transform: translate(-3px, -13px) scale(1.05); opacity: 0; }
+}
+
+@keyframes floatZLeft {
+  0% { transform: translate(0, 3px) scale(0.65); opacity: 0; }
+  25% { opacity: 0.95; }
+  100% { transform: translate(3px, -13px) scale(1.05); opacity: 0; }
+}
+
+@keyframes mochiRippleOut {
+  0% {
+    transform: scale(0.92) translateZ(0);
+    opacity: 0;
+  }
+  14% {
+    opacity: 0.82;
+  }
+  100% {
+    transform: scale(1.66) translateZ(0);
+    opacity: 0;
+  }
+}

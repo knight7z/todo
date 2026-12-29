@@ -1,0 +1,261 @@
+/* ==========================================================================
+   Todo Desktop Dual-Mode Themes (Scheme A: High-Legibility Frosted Surface)
+   Day   = Style A (Modern Light Frosted Glass)
+   Night = Style B (Obsidian Aurora Dark)
+   ========================================================================== */
+
+:root {
+  --motion-scale: 1.82;
+  --ease-spring: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --ease-spring-soft: cubic-bezier(0.2, 1.08, 0.34, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-snap: cubic-bezier(0.34, 1.38, 0.64, 1);
+
+  --dur-card-open: calc(340ms * var(--motion-scale));
+  --dur-card-close: calc(210ms * var(--motion-scale));
+  --dur-strike: calc(290ms * var(--motion-scale));
+  --dur-flip: calc(360ms * var(--motion-scale));
+  --dur-micro: calc(180ms * var(--motion-scale));
+  --dur-orb-snap: calc(440ms * var(--motion-scale));
+  --dur-orb-peek: calc(360ms * var(--motion-scale));
+
+  --orb-size: 44px;
+  --card-width: 352px;
+}
+
+/* --------------------------------------------------------------------------
+   DAY MODE: Style A (Modern Light Frosted Surface — tuned for real OS desktop)
+   -------------------------------------------------------------------------- */
+body.theme-light {
+  --card-radius: 18px;
+  --item-radius: 11px;
+  --input-radius: 11px;
+  --btn-radius: 8px;
+  --check-radius: 6px;
+
+  --card-bg: linear-gradient(
+    160deg,
+    rgba(250, 252, 255, 0.95) 0%,
+    rgba(241, 246, 253, 0.92) 55%,
+    rgba(244, 248, 255, 0.94) 100%
+  );
+  --dropdown-bg: #ffffff;
+  --dropdown-border: rgba(15, 23, 42, 0.11);
+  --card-border: 1px solid rgba(15, 23, 42, 0.085);
+  --card-shadow:
+    0 10px 22px -6px rgba(15, 23, 42, 0.12),
+    0 3px 8px -2px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --card-sheen: linear-gradient(155deg, rgba(255, 255, 255, 0.62) 0%, rgba(255, 255, 255, 0) 42%);
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #7c8aa0;
+  --text-done: #94a3b8;
+  --strike-color: #94a3b8;
+
+  --accent: #0067c0;
+  --accent-contrast: #ffffff;
+  --accent-soft: rgba(0, 103, 192, 0.11);
+  --accent-border: rgba(0, 103, 192, 0.28);
+  --accent-ring: rgba(0, 103, 192, 0.16);
+  --add-btn-bg: rgba(56, 152, 246, 0.14);
+  --add-btn-bg-hover: rgba(56, 152, 246, 0.23);
+  --add-btn-fg: #0a68c4;
+  --add-btn-border: rgba(56, 152, 246, 0.3);
+
+  --done-accent: #10b981;
+  --done-glow: rgba(16, 185, 129, 0.36);
+  --done-banner-bg: rgba(16, 185, 129, 0.12);
+  --done-banner-border: rgba(16, 185, 129, 0.28);
+
+  --star-color: #f59e0b;
+  --star-bg: rgba(245, 158, 11, 0.085);
+  --star-border: rgba(245, 158, 11, 0.34);
+
+  --repeat-fg: #6d28d9;
+  --repeat-bg: rgba(124, 58, 237, 0.1);
+  --repeat-border: rgba(124, 58, 237, 0.28);
+
+  --range-fg: #0f766e;
+  --range-bg: rgba(13, 148, 136, 0.1);
+  --range-border: rgba(13, 148, 136, 0.28);
+
+  --overdue-fg: #dc2626;
+  --overdue-bg: rgba(239, 68, 68, 0.1);
+  --overdue-border: rgba(239, 68, 68, 0.32);
+
+  --divider: rgba(15, 23, 42, 0.085);
+  --surface-subtle: rgba(255, 255, 255, 0.56);
+  --surface-hover: rgba(15, 23, 42, 0.06);
+  --surface-muted: rgba(15, 23, 42, 0.065);
+  --scrollbar: rgba(15, 23, 42, 0.18);
+
+  --input-bg: rgba(255, 255, 255, 0.86);
+  --input-border: rgba(15, 23, 42, 0.12);
+
+  --item-bg: rgba(255, 255, 255, 0.78);
+  --item-bg-hover: rgba(255, 255, 255, 0.98);
+  --item-border: rgba(15, 23, 42, 0.075);
+  --item-border-hover: rgba(0, 103, 192, 0.24);
+  --item-done-bg: rgba(241, 245, 249, 0.65);
+  --item-done-border: rgba(15, 23, 42, 0.05);
+  --action-pill-bg: rgba(255, 255, 255, 0.94);
+  --action-pill-border: rgba(15, 23, 42, 0.09);
+  --action-pill-shadow: -10px 0 14px -4px rgba(255, 255, 255, 0.95), 0 3px 10px rgba(15, 23, 42, 0.09);
+
+  --check-border: #94a3b8;
+  --check-done-bg: #94a3b8;
+  --check-done-fg: #ffffff;
+
+  --banner-bg: rgba(0, 103, 192, 0.085);
+  --banner-border: rgba(0, 103, 192, 0.24);
+
+  --modal-bg: #ffffff;
+  --modal-border: rgba(15, 23, 42, 0.12);
+
+  /* Orb */
+  --orb-bg: linear-gradient(145deg, rgba(255, 255, 255, 0.96), rgba(226, 238, 252, 0.92));
+  --orb-fg: #0067c0;
+  --orb-shadow:
+    0 8px 20px rgba(0, 103, 192, 0.26),
+    inset 0 1px 1px rgba(255, 255, 255, 0.96);
+  --orb-shadow-drag: 0 12px 26px rgba(0, 103, 192, 0.36);
+  --orb-glow-active: radial-gradient(circle, rgba(56, 189, 248, 0.62) 0%, rgba(0, 103, 192, 0.16) 62%, transparent 78%);
+  --orb-glow-done: radial-gradient(circle, rgba(52, 211, 153, 0.68) 0%, rgba(16, 185, 129, 0.16) 64%, transparent 78%);
+  --orb-ring-gradient: conic-gradient(from 0deg, #38bdf8, #818cf8, #0067c0, #38bdf8);
+  --orb-ring-done: conic-gradient(from 0deg, #34d399, #fbbf24, #10b981, #34d399);
+  --badge-bg: #0067c0;
+  --badge-fg: #ffffff;
+  --badge-border: rgba(255, 255, 255, 0.96);
+}
+
+/* --------------------------------------------------------------------------
+   NIGHT MODE: Style B (Obsidian Aurora Dark)
+   -------------------------------------------------------------------------- */
+body.theme-dark {
+  --card-radius: 20px;
+  --item-radius: 12px;
+  --input-radius: 12px;
+  --btn-radius: 9px;
+  --check-radius: 6px;
+
+  --card-bg: linear-gradient(
+    160deg,
+    rgba(16, 19, 34, 0.95) 0%,
+    rgba(11, 13, 24, 0.94) 100%
+  );
+  --dropdown-bg: #16192a;
+  --dropdown-border: rgba(167, 139, 250, 0.3);
+  --card-border: 1px solid rgba(167, 139, 250, 0.24);
+  --card-shadow:
+    0 12px 24px -6px rgba(4, 6, 18, 0.38),
+    0 3px 10px -2px rgba(15, 10, 38, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --card-sheen: radial-gradient(
+    260px circle at var(--mouse-x, 50%) var(--mouse-y, 0%),
+    rgba(139, 92, 246, 0.16),
+    rgba(56, 189, 248, 0.05) 45%,
+    transparent 75%
+  );
+
+  --text-primary: #f5f3ff;
+  --text-secondary: #c4b5fd;
+  --text-muted: #7c85a6;
+  --text-done: #606887;
+  --strike-color: #6b7280;
+
+  --accent: #a78bfa;
+  --accent-contrast: #0f0a21;
+  --accent-soft: rgba(167, 139, 250, 0.16);
+  --accent-border: rgba(167, 139, 250, 0.36);
+  --accent-ring: rgba(167, 139, 250, 0.24);
+  --add-btn-bg: rgba(167, 139, 250, 0.22);
+  --add-btn-bg-hover: rgba(167, 139, 250, 0.32);
+  --add-btn-fg: #ede9fe;
+  --add-btn-border: rgba(167, 139, 250, 0.38);
+
+  --done-accent: #2dd4bf;
+  --done-glow: rgba(45, 212, 191, 0.45);
+  --done-banner-bg: linear-gradient(135deg, rgba(45, 212, 191, 0.15), rgba(56, 189, 248, 0.09));
+  --done-banner-border: rgba(45, 212, 191, 0.34);
+
+  --star-color: #f472b6;
+  --star-bg: linear-gradient(135deg, rgba(244, 114, 182, 0.11), rgba(167, 139, 250, 0.06));
+  --star-border: rgba(244, 114, 182, 0.35);
+
+  --repeat-fg: #c4b5fd;
+  --repeat-bg: rgba(139, 92, 246, 0.18);
+  --repeat-border: rgba(167, 139, 250, 0.36);
+
+  --range-fg: #5eead4;
+  --range-bg: rgba(20, 184, 166, 0.16);
+  --range-border: rgba(45, 212, 191, 0.34);
+
+  --overdue-fg: #fca5a5;
+  --overdue-bg: rgba(239, 68, 68, 0.18);
+  --overdue-border: rgba(248, 113, 113, 0.4);
+
+  --divider: rgba(167, 139, 250, 0.14);
+  --surface-subtle: rgba(19, 22, 38, 0.7);
+  --surface-hover: rgba(167, 139, 250, 0.14);
+  --surface-muted: rgba(255, 255, 255, 0.07);
+  --scrollbar: rgba(167, 139, 250, 0.28);
+
+  --input-bg: rgba(18, 21, 36, 0.88);
+  --input-border: rgba(167, 139, 250, 0.22);
+
+  --item-bg: rgba(255, 255, 255, 0.045);
+  --item-bg-hover: rgba(167, 139, 250, 0.1);
+  --item-border: rgba(255, 255, 255, 0.065);
+  --item-border-hover: rgba(167, 139, 250, 0.36);
+  --item-done-bg: rgba(255, 255, 255, 0.02);
+  --item-done-border: rgba(255, 255, 255, 0.04);
+  --action-pill-bg: rgba(22, 26, 46, 0.94);
+  --action-pill-border: rgba(167, 139, 250, 0.28);
+  --action-pill-shadow: -10px 0 14px -4px rgba(16, 19, 34, 0.92), 0 4px 12px rgba(4, 6, 18, 0.48);
+
+  --check-border: #636b8c;
+  --check-done-bg: #64748b;
+  --check-done-fg: #0b0d16;
+
+  --banner-bg: linear-gradient(135deg, rgba(139, 92, 246, 0.18), rgba(56, 189, 248, 0.1));
+  --banner-border: rgba(167, 139, 250, 0.34);
+
+  --modal-bg: #151829;
+  --modal-border: rgba(167, 139, 250, 0.3);
+
+  --orb-bg: radial-gradient(circle at 30% 28%, #2a2452 0%, #121324 72%);
+  --orb-fg: #c4b5fd;
+  --orb-shadow:
+    0 8px 22px rgba(124, 58, 237, 0.44),
+    inset 0 1px 1px rgba(255, 255, 255, 0.22);
+  --orb-shadow-drag: 0 12px 28px rgba(139, 92, 246, 0.58);
+  --orb-glow-active: radial-gradient(circle, rgba(139, 92, 246, 0.78) 0%, rgba(56, 189, 248, 0.3) 55%, transparent 78%);
+  --orb-glow-done: radial-gradient(circle, rgba(45, 212, 191, 0.75) 0%, rgba(52, 211, 153, 0.24) 58%, transparent 78%);
+  --orb-ring-gradient: conic-gradient(from 0deg, #c084fc, #38bdf8, #f472b6, #818cf8, #c084fc);
+  --orb-ring-done: conic-gradient(from 0deg, #2dd4bf, #a7f3d0, #38bdf8, #2dd4bf);
+  --badge-bg: linear-gradient(135deg, #8b5cf6, #ec4899);
+  --badge-fg: #ffffff;
+  --badge-border: #121324;
+}
+
+body.theme-dark .todo-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, #8b5cf6, #38bdf8, #f472b6, transparent);
+  background-size: 200% 100%;
+  animation: auroraFlow 9s linear infinite;
+  z-index: 6;
+  opacity: 0.9;
+}
+
+@keyframes auroraFlow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}

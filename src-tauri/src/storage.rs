@@ -1,0 +1,1091 @@
+use crate::models::{BootstrapConfig, ImportPreview, SettingsData, TodoItem, TodosData};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{AppHandle, Manager};
+
+const BOOTSTRAP_FILE: &str = "bootstrap.json";
+const TODOS_FILE: &str = "todos.json";
+const SETTINGS_FILE: &str = "settings.json";
+const PORTABLE_FLAG: &str = "portable.flag";
+const BACKUPS_DIR: &str = "backups";
+const MAX_DAILY_BACKUPS: usize = 7;
+const MAX_BEFORE_IMPORT_BACKUPS: usize = 5;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub struct StoragePaths {
+    pub data_dir: PathBuf,
+    pub is_portable: bool,
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+fn bootstrap_path(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(dir) = exe_dir() {
+        if dir.join(PORTABLE_FLAG).exists() {
+            let data = dir.join("data");
+            return Ok(data.join(BOOTSTRAP_FILE));
+        }
+    }
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+    Ok(app_dir.join(BOOTSTRAP_FILE))
+}
+
+pub fn resolve_data_dir(app: &AppHandle) -> Result<StoragePaths, String> {
+    let portable_dir = exe_dir().and_then(|dir| {
+        if dir.join(PORTABLE_FLAG).exists() {
+            Some(dir.join("data"))
+        } else {
+            None
+        }
+    });
+
+    if let Ok(bp) = bootstrap_path(app) {
+        if bp.exists() {
+            match fs::read_to_string(&bp) {
+                Ok(raw) => match serde_json::from_str::<BootstrapConfig>(&raw) {
+                    Ok(cfg) => {
+                        if let Some(custom) = cfg.custom_data_dir {
+                            let custom_path = PathBuf::from(&custom);
+                            if !custom.trim().is_empty() {
+                                return Ok(StoragePaths {
+                                    data_dir: custom_path,
+                                    is_portable: portable_dir.is_some(),
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("解析 bootstrap.json 失败，已回退默认目录: {e}");
+                    }
+                },
+                Err(e) => {
+                    eprintln!("读取 bootstrap.json 失败，已回退默认目录: {e}");
+                }
+            }
+        }
+    }
+
+    if let Some(p_dir) = portable_dir {
+        return Ok(StoragePaths {
+            data_dir: p_dir,
+            is_portable: true,
+        });
+    }
+
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取默认数据目录: {e}"))?;
+    Ok(StoragePaths {
+        data_dir: app_dir,
+        is_portable: false,
+    })
+}
+
+#[cfg(windows)]
+fn local_now_parts() -> (u16, u16, u16, u16, u16, u16) {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut st = SystemTimeWin {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (st.year, st.month, st.day, st.hour, st.minute, st.second)
+}
+
+#[cfg(not(windows))]
+fn local_now_parts() -> (u16, u16, u16, u16, u16, u16) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let hour = (tod / 3_600) as u16;
+    let minute = ((tod % 3_600) / 60) as u16;
+    let second = (tod % 60) as u16;
+
+    // Howard Hinnant's civil_from_days algorithm (UTC fallback on non-Windows)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as u16;
+    (year, m as u16, d as u16, hour, minute, second)
+}
+
+fn local_date_stamp() -> String {
+    let (y, m, d, _, _, _) = local_now_parts();
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn local_datetime_stamp() -> String {
+    let (y, m, d, hh, mm, ss) = local_now_parts();
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+fn unique_temp_path(target: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    parent.join(format!(".{file_name}.{pid}.{seq}.tmp"))
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let src_wide: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_wide: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe {
+        MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+    }
+    let tmp_path = unique_temp_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时文件失败: {e}"));
+    }
+
+    if let Err(e) = replace_file_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("保存文件失败: {e}"));
+    }
+    Ok(())
+}
+
+pub fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    atomic_write_bytes(path, content.as_bytes())
+}
+
+pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| format!("序列化 JSON 失败: {e}"))?;
+    atomic_write_bytes(path, json.as_bytes())
+}
+
+fn preserve_corrupt_copy(path: &Path, file_name: &str) -> Option<String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stamp = local_datetime_stamp();
+    let mut dest_name = format!("{file_name}.corrupt-{stamp}");
+    let mut dest = parent.join(&dest_name);
+    if dest.exists() {
+        let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        dest_name = format!("{file_name}.corrupt-{stamp}-{seq}");
+        dest = parent.join(&dest_name);
+    }
+    match fs::copy(path, &dest) {
+        Ok(_) => Some(dest_name),
+        Err(e) => {
+            eprintln!("留存损坏文件副本失败 ({}): {e}", dest.display());
+            None
+        }
+    }
+}
+
+fn is_daily_backup_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() != 21 || !name.starts_with("todos-") || !name.ends_with(".json") {
+        return false;
+    }
+    let d = &b[6..16];
+    d[0].is_ascii_digit()
+        && d[1].is_ascii_digit()
+        && d[2].is_ascii_digit()
+        && d[3].is_ascii_digit()
+        && d[4] == b'-'
+        && d[5].is_ascii_digit()
+        && d[6].is_ascii_digit()
+        && d[7] == b'-'
+        && d[8].is_ascii_digit()
+        && d[9].is_ascii_digit()
+}
+
+fn is_before_import_backup_name(name: &str) -> bool {
+    name.starts_with("todos-before-import-") && name.ends_with(".json")
+}
+
+fn prune_backups(dir: &Path, predicate: impl Fn(&str) -> bool, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if predicate(&name) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    if names.len() > keep {
+        let remove_count = names.len() - keep;
+        for name in names.into_iter().take(remove_count) {
+            if let Err(e) = fs::remove_file(dir.join(&name)) {
+                eprintln!("清理旧备份失败 ({name}): {e}");
+            }
+        }
+    }
+}
+
+fn maybe_write_daily_backup_for_date(data_dir: &Path, todos: &TodosData, date_stamp: &str) {
+    if todos.days.is_empty() && todos.plans.is_empty() {
+        return;
+    }
+    let dir = data_dir.join(BACKUPS_DIR);
+    let target = dir.join(format!("todos-{date_stamp}.json"));
+    if !target.exists() {
+        if let Err(e) = atomic_write_json(&target, todos) {
+            eprintln!("写入每日自动备份失败: {e}");
+            return;
+        }
+    }
+    prune_backups(&dir, is_daily_backup_name, MAX_DAILY_BACKUPS);
+}
+
+pub fn maybe_write_daily_backup(data_dir: &Path, todos: &TodosData) {
+    maybe_write_daily_backup_for_date(data_dir, todos, &local_date_stamp());
+}
+
+fn write_before_import_backup_with_stamp(data_dir: &Path, stamp: &str) {
+    let todos_path = data_dir.join(TODOS_FILE);
+    let bytes = match fs::read(&todos_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("读取覆盖导入前原文件失败: {e}");
+            return;
+        }
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return;
+    }
+    let dir = data_dir.join(BACKUPS_DIR);
+    let mut name = format!("todos-before-import-{stamp}.json");
+    let mut target = dir.join(&name);
+    if target.exists() {
+        let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        name = format!("todos-before-import-{stamp}-{seq:02}.json");
+        target = dir.join(&name);
+    }
+    if let Err(e) = atomic_write_bytes(&target, &bytes) {
+        eprintln!("写入覆盖导入前备份失败: {e}");
+        return;
+    }
+    prune_backups(&dir, is_before_import_backup_name, MAX_BEFORE_IMPORT_BACKUPS);
+}
+
+pub fn write_before_import_backup(data_dir: &Path) {
+    write_before_import_backup_with_stamp(data_dir, &local_datetime_stamp());
+}
+
+pub fn load_todos(data_dir: &Path) -> (TodosData, Option<String>) {
+    let path = data_dir.join(TODOS_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return (TodosData::default(), None),
+        Err(e) => {
+            let copied = preserve_corrupt_copy(&path, TODOS_FILE);
+            let suffix = copied
+                .map(|n| format!("（已留存副本 {n}）"))
+                .unwrap_or_default();
+            let msg = format!("读取 {TODOS_FILE} 失败: {e}{suffix}");
+            eprintln!("{msg}");
+            return (TodosData::default(), Some(msg));
+        }
+    };
+    match serde_json::from_str::<TodosData>(&raw) {
+        Ok(todos) => (todos, None),
+        Err(e) => {
+            let copied = preserve_corrupt_copy(&path, TODOS_FILE);
+            let suffix = copied
+                .map(|n| format!("（已留存副本 {n}）"))
+                .unwrap_or_default();
+            let msg = format!("{TODOS_FILE} 内容损坏，无法解析: {e}{suffix}");
+            eprintln!("{msg}");
+            (TodosData::default(), Some(msg))
+        }
+    }
+}
+
+pub fn save_todos(data_dir: &Path, todos: &TodosData) -> Result<(), String> {
+    atomic_write_json(&data_dir.join(TODOS_FILE), todos)?;
+    maybe_write_daily_backup(data_dir, todos);
+    Ok(())
+}
+
+pub fn load_settings(data_dir: &Path) -> (SettingsData, Option<String>) {
+    let path = data_dir.join(SETTINGS_FILE);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return (SettingsData::default(), None),
+        Err(e) => {
+            let copied = preserve_corrupt_copy(&path, SETTINGS_FILE);
+            let suffix = copied
+                .map(|n| format!("（已留存副本 {n}）"))
+                .unwrap_or_default();
+            let msg = format!("读取 {SETTINGS_FILE} 失败: {e}{suffix}");
+            eprintln!("{msg}");
+            return (SettingsData::default(), Some(msg));
+        }
+    };
+    match serde_json::from_str::<SettingsData>(&raw) {
+        Ok(settings) => (settings, None),
+        Err(e) => {
+            let copied = preserve_corrupt_copy(&path, SETTINGS_FILE);
+            let suffix = copied
+                .map(|n| format!("（已留存副本 {n}）"))
+                .unwrap_or_default();
+            let msg = format!("{SETTINGS_FILE} 内容损坏，无法解析: {e}{suffix}");
+            eprintln!("{msg}");
+            (SettingsData::default(), Some(msg))
+        }
+    }
+}
+
+pub fn save_settings(data_dir: &Path, settings: &SettingsData) -> Result<(), String> {
+    atomic_write_json(&data_dir.join(SETTINGS_FILE), settings)
+}
+
+fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建目标目录: {e}"))?;
+    let probe = unique_temp_path(&dir.join(".write-probe"));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| format!("目标目录不可写: {e}"))?;
+    let res = file.write_all(b"ok").and_then(|_| file.flush());
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    res.map_err(|e| format!("目标目录不可写: {e}"))
+}
+
+pub fn set_custom_data_dir(
+    app: &AppHandle,
+    new_dir: Option<String>,
+    current_todos: &TodosData,
+    current_settings: &SettingsData,
+    current_todos_err: Option<&str>,
+) -> Result<(StoragePaths, TodosData, Option<String>, SettingsData, Option<String>), String> {
+    if let Some(ref custom) = new_dir {
+        if !custom.trim().is_empty() {
+            ensure_dir_writable(&PathBuf::from(custom))?;
+        }
+    }
+
+    let bp = bootstrap_path(app)?;
+    let cfg = BootstrapConfig {
+        custom_data_dir: new_dir.clone(),
+    };
+    atomic_write_json(&bp, &cfg)?;
+
+    let resolved = resolve_data_dir(app)?;
+    fs::create_dir_all(&resolved.data_dir).map_err(|e| format!("无法创建目标目录: {e}"))?;
+
+    let target_todos_path = resolved.data_dir.join(TODOS_FILE);
+    let (next_todos, next_todos_err) = if target_todos_path.exists() {
+        let (loaded, err) = load_todos(&resolved.data_dir);
+        if err.is_none() {
+            maybe_write_daily_backup(&resolved.data_dir, &loaded);
+        }
+        (loaded, err)
+    } else if current_todos_err.is_none() {
+        save_todos(&resolved.data_dir, current_todos)?;
+        (current_todos.clone(), None)
+    } else {
+        (TodosData::default(), None)
+    };
+
+    let target_settings_path = resolved.data_dir.join(SETTINGS_FILE);
+    let (mut next_settings, next_settings_err) = if target_settings_path.exists() {
+        load_settings(&resolved.data_dir)
+    } else {
+        (current_settings.clone(), None)
+    };
+    if next_settings_err.is_none() {
+        next_settings.custom_data_dir = new_dir;
+        save_settings(&resolved.data_dir, &next_settings)?;
+    }
+
+    Ok((
+        resolved,
+        next_todos,
+        next_todos_err,
+        next_settings,
+        next_settings_err,
+    ))
+}
+
+pub fn preview_import_file(file_path: &Path) -> Result<ImportPreview, String> {
+    let raw = fs::read_to_string(file_path).map_err(|e| format!("读取备份文件失败: {e}"))?;
+    let parsed =
+        serde_json::from_str::<TodosData>(&raw).map_err(|e| format!("备份文件格式无效: {e}"))?;
+    let total_days = parsed.days.values().filter(|v| !v.is_empty()).count();
+    let total_items: usize = parsed.days.values().map(|v| v.len()).sum();
+    let total_plans = parsed.plans.len();
+    Ok(ImportPreview {
+        total_days,
+        total_items,
+        total_plans,
+    })
+}
+
+pub fn import_todos_file(
+    file_path: &Path,
+    mode: &str,
+    current: &TodosData,
+) -> Result<TodosData, String> {
+    let raw = fs::read_to_string(file_path).map_err(|e| format!("读取备份文件失败: {e}"))?;
+    let imported =
+        serde_json::from_str::<TodosData>(&raw).map_err(|e| format!("备份文件格式无效: {e}"))?;
+
+    if mode == "overwrite" {
+        return Ok(imported);
+    }
+
+    // Merge mode: deduplicate by id and (normalized text + fromDate) per day
+    let mut merged = current.clone();
+    for (day, dismissed) in imported.dismissed_rollover_for {
+        if dismissed {
+            merged.dismissed_rollover_for.insert(day, true);
+        }
+    }
+
+    for (day, items) in imported.days {
+        let entry = merged.days.entry(day).or_default();
+        let mut seen_ids: HashSet<String> = entry.iter().map(|t| t.id.clone()).collect();
+        let mut seen_sigs: HashSet<(String, Option<String>)> = entry
+            .iter()
+            .map(|t| (t.text.trim().to_string(), t.from_date.clone()))
+            .collect();
+        let mut max_order = entry.iter().map(|t| t.created_order).max().unwrap_or(0);
+
+        for mut item in items {
+            let sig = (item.text.trim().to_string(), item.from_date.clone());
+            if seen_ids.contains(&item.id) || seen_sigs.contains(&sig) {
+                continue;
+            }
+            if item.created_order <= 0 {
+                max_order += 1;
+                item.created_order = max_order;
+            } else {
+                max_order = max_order.max(item.created_order);
+            }
+            seen_ids.insert(item.id.clone());
+            seen_sigs.insert(sig);
+            entry.push(item);
+        }
+    }
+
+    // Merge plans by id: merge done_dates, skipped_dates union, and range_done_date if missing locally
+    let mut plan_index_by_id: HashMap<String, usize> = merged
+        .plans
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.id.clone(), idx))
+        .collect();
+    let mut max_plan_order = merged
+        .plans
+        .iter()
+        .map(|p| p.created_order)
+        .max()
+        .unwrap_or(0);
+
+    for mut imp_plan in imported.plans {
+        if let Some(&idx) = plan_index_by_id.get(&imp_plan.id) {
+            let existing = &mut merged.plans[idx];
+            for (k, v) in imp_plan.done_dates {
+                existing.done_dates.entry(k).or_insert(v);
+            }
+            let mut seen_skipped: HashSet<String> =
+                existing.skipped_dates.iter().cloned().collect();
+            for d in imp_plan.skipped_dates {
+                if seen_skipped.insert(d.clone()) {
+                    existing.skipped_dates.push(d);
+                }
+            }
+            if existing.range_done_date.is_none() && imp_plan.range_done_date.is_some() {
+                existing.range_done_date = imp_plan.range_done_date;
+                existing.range_done_at = imp_plan.range_done_at;
+            }
+        } else {
+            if imp_plan.created_order <= 0 {
+                max_plan_order += 1;
+                imp_plan.created_order = max_plan_order;
+            } else {
+                max_plan_order = max_plan_order.max(imp_plan.created_order);
+            }
+            let idx = merged.plans.len();
+            plan_index_by_id.insert(imp_plan.id.clone(), idx);
+            merged.plans.push(imp_plan);
+        }
+    }
+
+    Ok(merged)
+}
+
+#[allow(dead_code)]
+fn _dedup_helper(_items: &[TodoItem]) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("todo_test_{name}_{nanos}"))
+    }
+
+    fn sample_item(id: &str, text: &str, order: i64) -> TodoItem {
+        TodoItem {
+            id: id.to_string(),
+            text: text.to_string(),
+            done: false,
+            done_at: None,
+            starred: false,
+            note: String::new(),
+            from_date: None,
+            moved_to_date: None,
+            created_order: order,
+        }
+    }
+
+    #[test]
+    fn default_todos_is_empty() {
+        let todos = TodosData::default();
+        assert_eq!(todos.version, 1);
+        assert!(todos.days.is_empty());
+        assert!(todos.dismissed_rollover_for.is_empty());
+        assert!(todos.plans.is_empty());
+    }
+
+    #[test]
+    fn legacy_json_without_plans_loads_cleanly() {
+        let dir = temp_test_dir("legacy_no_plans");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_json = r#"{
+            "version": 1,
+            "dismissedRolloverFor": {},
+            "days": {
+                "2026-12-20": [
+                    {
+                        "id": "old_1",
+                        "text": "老数据待办",
+                        "done": false,
+                        "doneAt": null,
+                        "starred": true,
+                        "note": "兼容检查",
+                        "createdOrder": 1
+                    }
+                ]
+            }
+        }"#;
+        fs::write(dir.join(TODOS_FILE), legacy_json).unwrap();
+        let (loaded, err) = load_todos(&dir);
+        assert!(err.is_none());
+        assert!(loaded.plans.is_empty());
+        assert_eq!(loaded.days["2026-12-20"][0].text, "老数据待办");
+        let corrupt_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert!(corrupt_files.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plans_roundtrip_and_daily_backup_with_only_plans() {
+        use crate::models::PlanItem;
+
+        let dir = temp_test_dir("plans_roundtrip");
+        let mut repeat_done = HashMap::new();
+        repeat_done.insert("2026-12-22".to_string(), "09:30".to_string());
+
+        let repeat_plan = PlanItem {
+            id: "p_repeat_1".to_string(),
+            kind: "repeat".to_string(),
+            text: "每周一写周报".to_string(),
+            note: "发给组长".to_string(),
+            starred: true,
+            created_date: "2026-12-20".to_string(),
+            created_order: 1,
+            repeat_freq: Some("weekly".to_string()),
+            repeat_weekdays: vec![1, 3],
+            repeat_month_day: None,
+            start_date: None,
+            end_date: None,
+            done_dates: repeat_done,
+            skipped_dates: vec!["2026-12-24".to_string()],
+            range_done_date: None,
+            range_done_at: None,
+        };
+
+        let range_plan = PlanItem {
+            id: "p_range_1".to_string(),
+            kind: "range".to_string(),
+            text: "完成季度总结".to_string(),
+            note: String::new(),
+            starred: false,
+            created_date: "2026-12-25".to_string(),
+            created_order: 2,
+            repeat_freq: None,
+            repeat_weekdays: vec![],
+            repeat_month_day: None,
+            start_date: Some("2026-12-25".to_string()),
+            end_date: Some("2026-12-31".to_string()),
+            done_dates: HashMap::new(),
+            skipped_dates: vec![],
+            range_done_date: Some("2026-12-28".to_string()),
+            range_done_at: Some("18:05".to_string()),
+        };
+
+        let mut todos = TodosData::default();
+        todos.plans = vec![repeat_plan, range_plan];
+        assert!(todos.days.is_empty());
+
+        save_todos(&dir, &todos).unwrap();
+        let (loaded, err) = load_todos(&dir);
+        assert!(err.is_none());
+        assert_eq!(loaded.plans.len(), 2);
+        assert_eq!(loaded.plans[0].kind, "repeat");
+        assert_eq!(loaded.plans[0].repeat_freq.as_deref(), Some("weekly"));
+        assert_eq!(loaded.plans[0].repeat_weekdays, vec![1, 3]);
+        assert_eq!(
+            loaded.plans[0].done_dates.get("2026-12-22").map(String::as_str),
+            Some("09:30")
+        );
+        assert_eq!(loaded.plans[0].skipped_dates, vec!["2026-12-24"]);
+        assert_eq!(loaded.plans[1].kind, "range");
+        assert_eq!(loaded.plans[1].start_date.as_deref(), Some("2026-12-25"));
+        assert_eq!(loaded.plans[1].end_date.as_deref(), Some("2026-12-31"));
+        assert_eq!(loaded.plans[1].range_done_date.as_deref(), Some("2026-12-28"));
+        assert_eq!(loaded.plans[1].range_done_at.as_deref(), Some("18:05"));
+
+        // Verify daily backup was written even though days is empty
+        let backup_file = dir.join(BACKUPS_DIR).join(format!("todos-{}.json", local_date_stamp()));
+        assert!(backup_file.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_merge_combines_plans_and_preview_counts_plans() {
+        use crate::models::PlanItem;
+
+        let dir = temp_test_dir("merge_plans");
+        let import_path = dir.join("backup_plans.json");
+
+        let mut local_done = HashMap::new();
+        local_done.insert("2026-12-22".to_string(), "09:00".to_string());
+        let mut current = TodosData::default();
+        current.plans.push(PlanItem {
+            id: "p_1".to_string(),
+            kind: "repeat".to_string(),
+            text: "每日复盘".to_string(),
+            note: String::new(),
+            starred: false,
+            created_date: "2026-12-20".to_string(),
+            created_order: 1,
+            repeat_freq: Some("daily".to_string()),
+            repeat_weekdays: vec![],
+            repeat_month_day: None,
+            start_date: None,
+            end_date: None,
+            done_dates: local_done,
+            skipped_dates: vec!["2026-12-23".to_string()],
+            range_done_date: None,
+            range_done_at: None,
+        });
+        current.plans.push(PlanItem {
+            id: "p_range_local".to_string(),
+            kind: "range".to_string(),
+            text: "区间目标".to_string(),
+            note: String::new(),
+            starred: false,
+            created_date: "2026-12-20".to_string(),
+            created_order: 2,
+            repeat_freq: None,
+            repeat_weekdays: vec![],
+            repeat_month_day: None,
+            start_date: Some("2026-12-20".to_string()),
+            end_date: Some("2026-12-26".to_string()),
+            done_dates: HashMap::new(),
+            skipped_dates: vec![],
+            range_done_date: None,
+            range_done_at: None,
+        });
+
+        let mut imp_done = HashMap::new();
+        imp_done.insert("2026-12-22".to_string(), "10:00".to_string()); // should keep local 09:00
+        imp_done.insert("2026-12-24".to_string(), "21:15".to_string()); // should merge in
+        let mut backup = TodosData::default();
+        backup.plans.push(PlanItem {
+            id: "p_1".to_string(),
+            kind: "repeat".to_string(),
+            text: "每日复盘".to_string(),
+            note: String::new(),
+            starred: false,
+            created_date: "2026-12-20".to_string(),
+            created_order: 1,
+            repeat_freq: Some("daily".to_string()),
+            repeat_weekdays: vec![],
+            repeat_month_day: None,
+            start_date: None,
+            end_date: None,
+            done_dates: imp_done,
+            skipped_dates: vec!["2026-12-23".to_string(), "2026-12-25".to_string()],
+            range_done_date: None,
+            range_done_at: None,
+        });
+        backup.plans.push(PlanItem {
+            id: "p_range_local".to_string(),
+            kind: "range".to_string(),
+            text: "区间目标".to_string(),
+            note: String::new(),
+            starred: false,
+            created_date: "2026-12-20".to_string(),
+            created_order: 2,
+            repeat_freq: None,
+            repeat_weekdays: vec![],
+            repeat_month_day: None,
+            start_date: Some("2026-12-20".to_string()),
+            end_date: Some("2026-12-26".to_string()),
+            done_dates: HashMap::new(),
+            skipped_dates: vec![],
+            range_done_date: Some("2026-12-25".to_string()),
+            range_done_at: Some("16:40".to_string()),
+        });
+        backup.plans.push(PlanItem {
+            id: "p_new".to_string(),
+            kind: "repeat".to_string(),
+            text: "每月缴房租".to_string(),
+            note: String::new(),
+            starred: true,
+            created_date: "2026-12-25".to_string(),
+            created_order: 0,
+            repeat_freq: Some("monthly".to_string()),
+            repeat_weekdays: vec![],
+            repeat_month_day: Some(15),
+            start_date: None,
+            end_date: None,
+            done_dates: HashMap::new(),
+            skipped_dates: vec![],
+            range_done_date: None,
+            range_done_at: None,
+        });
+
+        atomic_write_json(&import_path, &backup).unwrap();
+
+        let preview = preview_import_file(&import_path).unwrap();
+        assert_eq!(preview.total_plans, 3);
+
+        let merged = import_todos_file(&import_path, "merge", &current).unwrap();
+        assert_eq!(merged.plans.len(), 3);
+        let p1 = merged.plans.iter().find(|p| p.id == "p_1").unwrap();
+        assert_eq!(p1.done_dates.len(), 2);
+        assert_eq!(p1.done_dates.get("2026-12-22").map(String::as_str), Some("09:00"));
+        assert_eq!(p1.done_dates.get("2026-12-24").map(String::as_str), Some("21:15"));
+        assert_eq!(p1.skipped_dates, vec!["2026-12-23", "2026-12-25"]);
+
+        let pr = merged.plans.iter().find(|p| p.id == "p_range_local").unwrap();
+        assert_eq!(pr.range_done_date.as_deref(), Some("2026-12-25"));
+        assert_eq!(pr.range_done_at.as_deref(), Some("16:40"));
+
+        let pnew = merged.plans.iter().find(|p| p.id == "p_new").unwrap();
+        assert_eq!(pnew.created_order, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_save_and_load_roundtrip() {
+        let dir = temp_test_dir("roundtrip");
+        let mut todos = TodosData::default();
+        todos.days.insert(
+            "2026-12-15".to_string(),
+            vec![sample_item("t_1", "写文档", 1)],
+        );
+        save_todos(&dir, &todos).unwrap();
+        let (loaded, err) = load_todos(&dir);
+        assert!(err.is_none());
+        assert_eq!(loaded.days["2026-12-15"].len(), 1);
+        assert_eq!(loaded.days["2026-12-15"][0].text, "写文档");
+
+        // Verify atomic overwrite updates content and leaves no temp files
+        todos.days.insert(
+            "2026-12-16".to_string(),
+            vec![sample_item("t_2", "覆盖写入验证", 1)],
+        );
+        save_todos(&dir, &todos).unwrap();
+        let (loaded2, err2) = load_todos(&dir);
+        assert!(err2.is_none());
+        assert_eq!(loaded2.days["2026-12-16"][0].text, "覆盖写入验证");
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let mut settings = SettingsData::default();
+        settings.theme_mode = "dark".to_string();
+        settings.motion_speed = 0.55;
+        save_settings(&dir, &settings).unwrap();
+        let (loaded_s, s_err) = load_settings(&dir);
+        assert!(s_err.is_none());
+        assert_eq!(loaded_s.theme_mode, "dark");
+        assert!((loaded_s.motion_speed - 0.55).abs() < 1e-6);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_files_preserve_copy_and_return_error() {
+        let dir = temp_test_dir("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+
+        let todos_path = dir.join(TODOS_FILE);
+        fs::write(&todos_path, "{ broken json").unwrap();
+        let (todos, err) = load_todos(&dir);
+        assert!(todos.days.is_empty());
+        assert!(err.is_some());
+        assert!(err.unwrap().contains("损坏"));
+
+        let settings_path = dir.join(SETTINGS_FILE);
+        fs::write(&settings_path, "not-json").unwrap();
+        let (_settings, s_err) = load_settings(&dir);
+        assert!(s_err.is_some());
+        assert!(s_err.unwrap().contains("损坏"));
+
+        let corrupt_files: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".corrupt-"))
+            .collect();
+        assert!(corrupt_files.iter().any(|n| n.starts_with("todos.json.corrupt-")));
+        assert!(corrupt_files.iter().any(|n| n.starts_with("settings.json.corrupt-")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daily_backups_are_created_and_pruned_to_seven() {
+        let dir = temp_test_dir("daily_backups");
+        let mut todos = TodosData::default();
+        todos.days.insert(
+            "2026-12-15".to_string(),
+            vec![sample_item("t_1", "备份测试", 1)],
+        );
+
+        for day in 1..=9 {
+            let stamp = format!("2026-12-{day:02}");
+            maybe_write_daily_backup_for_date(&dir, &todos, &stamp);
+        }
+
+        let bdir = dir.join(BACKUPS_DIR);
+        let mut names: Vec<String> = fs::read_dir(&bdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| is_daily_backup_name(n))
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), MAX_DAILY_BACKUPS);
+        assert_eq!(names.first().unwrap(), "todos-2026-12-03.json");
+        assert_eq!(names.last().unwrap(), "todos-2026-12-09.json");
+
+        // Empty todos should not create a new backup
+        let empty = TodosData::default();
+        maybe_write_daily_backup_for_date(&dir, &empty, "2026-12-10");
+        assert!(!bdir.join("todos-2026-12-10.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn before_import_backup_is_created_and_pruned_to_five() {
+        let dir = temp_test_dir("before_import");
+        let mut todos = TodosData::default();
+        todos.days.insert(
+            "2026-12-15".to_string(),
+            vec![sample_item("t_1", "覆盖前待办", 1)],
+        );
+        atomic_write_json(&dir.join(TODOS_FILE), &todos).unwrap();
+
+        for i in 1..=7 {
+            let stamp = format!("20261215-1200{i:02}");
+            write_before_import_backup_with_stamp(&dir, &stamp);
+        }
+
+        let bdir = dir.join(BACKUPS_DIR);
+        let mut names: Vec<String> = fs::read_dir(&bdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| is_before_import_backup_name(n))
+            .collect();
+        names.sort();
+        assert_eq!(names.len(), MAX_BEFORE_IMPORT_BACKUPS);
+        assert_eq!(names.first().unwrap(), "todos-before-import-20261215-120003.json");
+        assert_eq!(names.last().unwrap(), "todos-before-import-20261215-120007.json");
+
+        let raw = fs::read_to_string(bdir.join(names.last().unwrap())).unwrap();
+        let parsed: TodosData = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.days["2026-12-15"][0].text, "覆盖前待办");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_merge_dedups_and_overwrite_replaces() {
+        let dir = temp_test_dir("import");
+        let import_path = dir.join("backup.json");
+
+        let mut current = TodosData::default();
+        current.days.insert(
+            "2026-12-15".to_string(),
+            vec![sample_item("t_1", "原有待办", 1)],
+        );
+
+        let mut backup = TodosData::default();
+        backup.days.insert(
+            "2026-12-15".to_string(),
+            vec![
+                sample_item("t_1", "原有待办", 1),
+                sample_item("t_dup_text", "  原有待办  ", 2),
+                sample_item("t_2", "新增合并待办", 3),
+            ],
+        );
+        backup.days.insert(
+            "2026-12-14".to_string(),
+            vec![sample_item("t_3", "昨日记录", 1)],
+        );
+        atomic_write_json(&import_path, &backup).unwrap();
+
+        let preview = preview_import_file(&import_path).unwrap();
+        assert_eq!(preview.total_days, 2);
+        assert_eq!(preview.total_items, 4);
+
+        let merged = import_todos_file(&import_path, "merge", &current).unwrap();
+        assert_eq!(merged.days["2026-12-15"].len(), 2);
+        assert_eq!(merged.days["2026-12-14"].len(), 1);
+
+        let overwritten = import_todos_file(&import_path, "overwrite", &current).unwrap();
+        assert_eq!(overwritten.days["2026-12-15"].len(), 3);
+        assert_eq!(overwritten.days["2026-12-14"].len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
