@@ -1,0 +1,250 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate version and signing secret
+        id: meta
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tauriConf = Get-Content -Raw -Encoding UTF8 'src-tauri/tauri.conf.json' | ConvertFrom-Json
+          $ver = [string]$tauriConf.version
+          $tag = $env:GITHUB_REF_NAME
+          $tagVer = $tag -replace '^v', ''
+
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            throw 'src-tauri/tauri.conf.json is missing version.'
+          }
+          if ($ver -ne $tagVer) {
+            throw "Tag version ($tag -> $tagVer) does not match src-tauri/tauri.conf.json version ($ver)."
+          }
+
+          $cargoText = Get-Content -Raw -Encoding UTF8 'src-tauri/Cargo.toml'
+          if ($cargoText -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $cargoVer = $Matches[1]
+            if ($cargoVer -ne $ver) {
+              Write-Warning "src-tauri/Cargo.toml version ($cargoVer) differs from tauri.conf.json ($ver)."
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw 'GitHub Secret TAURI_SIGNING_PRIVATE_KEY is missing or empty.'
+          }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+          Write-Host "Validated release tag=$tag version=$ver"
+
+      - name: Build Tauri installers (NSIS & MSI)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm tauri build --bundles nsis,msi
+          if ($LASTEXITCODE -ne 0) {
+            throw "pnpm tauri build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package and sign portable zip
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $exePath = 'src-tauri/target/release/Todo.exe'
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Missing built binary: $exePath"
+          }
+
+          $distDir = Join-Path (Get-Location) 'release-dist'
+          $stageDir = Join-Path $distDir 'portable-stage'
+          if (Test-Path -LiteralPath $distDir) {
+            Remove-Item -Recurse -Force -LiteralPath $distDir
+          }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'Todo.exe')
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $stageDir 'portable.flag'), 'portable', $utf8NoBom)
+
+          $readme = @(
+            'Todo 绿色便携版使用说明'
+            '========================'
+            ''
+            '1. 直接双击 Todo.exe 即可运行（无需安装）。'
+            '2. 启动后会静默显示右上角/右侧边缘的 44px 发光悬浮球，点击悬浮球即可展开或收起待办卡片；在系统托盘左键点击图标也可直接展开卡片。'
+            '3. 便携数据保存：因为同目录包含 portable.flag，你的 todos.json、settings.json 与 backups\ 会自动保存在当前目录的 data\ 文件夹中（也可在「设置 → 更改存储目录」中改到 OneDrive / 坚果云目录）。'
+            '4. 自动更新与数据保护：解压本压缩包时不包含 data\ 目录；在「设置 → 软件更新」中更新便携版时，仅会校验签名并安全替换 Todo.exe（更新前自动备份至 data\backups\），不会覆盖或删除你的 data\、portable.flag 或使用说明。若目录只读，可前往 GitHub Release 下载页手动替换 Todo.exe。'
+            '5. 若不需要便携目录模式，单独拷贝 Todo.exe 即可作为免安装单文件运行（数据保存在系统 %APPDATA%\com.vibe.todo）。'
+          ) -join "`r`n"
+          [System.IO.File]::WriteAllText((Join-Path $stageDir '使用说明.txt'), $readme, $utf8NoBom)
+
+          $portableZip = Join-Path $distDir "Todo_${ver}_x64-portable.zip"
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::Open($portableZip, [System.IO.Compression.ZipArchiveMode]::Create, [System.Text.Encoding]::UTF8)
+          try {
+            foreach ($fileName in @('Todo.exe', 'portable.flag', '使用说明.txt')) {
+              $fullPath = Join-Path $stageDir $fileName
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip,
+                $fullPath,
+                $fileName,
+                [System.IO.Compression.CompressionLevel]::Optimal
+              ) | Out-Null
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+          # Sanity-check zip contents: flat, exactly 3 files, no data/
+          $verifyZip = [System.IO.Compression.ZipFile]::Open($portableZip, [System.IO.Compression.ZipArchiveMode]::Read, [System.Text.Encoding]::UTF8)
+          try {
+            $entries = @($verifyZip.Entries | ForEach-Object { $_.FullName })
+            Write-Host "Portable zip entries: $($entries -join ', ')"
+            $expected = @('Todo.exe', 'portable.flag', '使用说明.txt')
+            if ($entries.Count -ne 3) {
+              throw "Expected exactly 3 entries in portable zip, got $($entries.Count): $($entries -join ', ')"
+            }
+            foreach ($exp in $expected) {
+              if ($entries -notcontains $exp) {
+                throw "Missing expected entry '$exp' in portable zip."
+              }
+            }
+            if ($entries | Where-Object { $_ -match '(^|[\\/])data([\\/]|$)' }) {
+              throw 'Portable zip must NOT contain data/ directory.'
+            }
+          } finally {
+            $verifyZip.Dispose()
+          }
+
+          pnpm tauri signer sign --app-version $ver $portableZip
+          if ($LASTEXITCODE -ne 0) {
+            throw "pnpm tauri signer sign failed with exit code $LASTEXITCODE"
+          }
+          if (-not (Test-Path -LiteralPath "${portableZip}.sig")) {
+            throw "Expected portable signature file not found: ${portableZip}.sig"
+          }
+
+      - name: Generate latest.json and release notes
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:RELEASE_VERSION
+          $tag = $env:RELEASE_TAG
+          $distDir = Join-Path (Get-Location) 'release-dist'
+
+          $nsisExe = "src-tauri/target/release/bundle/nsis/Todo_${ver}_x64-setup.exe"
+          $nsisSig = "${nsisExe}.sig"
+          $msiFile = "src-tauri/target/release/bundle/msi/Todo_${ver}_x64_en-US.msi"
+          $portableZip = Join-Path $distDir "Todo_${ver}_x64-portable.zip"
+          $portableSig = "${portableZip}.sig"
+
+          foreach ($path in @($nsisExe, $nsisSig, $msiFile, $portableZip, $portableSig)) {
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Required release artifact missing: $path"
+            }
+          }
+
+          $prevTag = git describe --tags --abbrev=0 "${tag}^" 2>$null
+          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($prevTag)) {
+            $logLines = @(git log "${prevTag}..${tag}" --no-merges --pretty=format:'- %s')
+            $notes = ($logLines -join "`n").Trim()
+          } else {
+            $notes = (git log -1 --pretty=format:'- %s').Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "Todo $tag"
+          }
+
+          $pubDate = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag"
+          $nsisSigText = (Get-Content -Raw -Encoding UTF8 $nsisSig).Trim()
+          $portableSigText = (Get-Content -Raw -Encoding UTF8 $portableSig).Trim()
+
+          $latest = [ordered]@{
+            version   = $ver
+            notes     = $notes
+            pub_date  = $pubDate
+            platforms = [ordered]@{
+              'windows-x86_64' = [ordered]@{
+                signature = $nsisSigText
+                url       = "$baseUrl/Todo_${ver}_x64-setup.exe"
+              }
+            }
+            portable  = [ordered]@{
+              url       = "$baseUrl/Todo_${ver}_x64-portable.zip"
+              signature = $portableSigText
+            }
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $latestPath = Join-Path $distDir 'latest.json'
+          $notesPath = Join-Path $distDir 'notes.md'
+          [System.IO.File]::WriteAllText($latestPath, ($latest | ConvertTo-Json -Depth 6), $utf8NoBom)
+          [System.IO.File]::WriteAllText($notesPath, $notes, $utf8NoBom)
+
+          Write-Host 'Generated latest.json:'
+          Get-Content -Raw -Encoding UTF8 $latestPath
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Todo ${{ steps.meta.outputs.tag }}
+          body_path: release-dist/notes.md
+          files: |
+            src-tauri/target/release/bundle/nsis/Todo_${{ steps.meta.outputs.version }}_x64-setup.exe
+            src-tauri/target/release/bundle/nsis/Todo_${{ steps.meta.outputs.version }}_x64-setup.exe.sig
+            src-tauri/target/release/bundle/msi/Todo_${{ steps.meta.outputs.version }}_x64_en-US.msi
+            release-dist/Todo_${{ steps.meta.outputs.version }}_x64-portable.zip
+            release-dist/Todo_${{ steps.meta.outputs.version }}_x64-portable.zip.sig
+            release-dist/latest.json

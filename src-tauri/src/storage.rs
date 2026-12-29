@@ -14,6 +14,10 @@ const PORTABLE_FLAG: &str = "portable.flag";
 const BACKUPS_DIR: &str = "backups";
 const MAX_DAILY_BACKUPS: usize = 7;
 const MAX_BEFORE_IMPORT_BACKUPS: usize = 5;
+const MAX_BEFORE_UPDATE_BACKUPS: usize = 5;
+
+pub const CURRENT_TODOS_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -307,6 +311,99 @@ fn is_before_import_backup_name(name: &str) -> bool {
     name.starts_with("todos-before-import-") && name.ends_with(".json")
 }
 
+fn is_before_update_todos_backup_name(name: &str) -> bool {
+    name.starts_with("todos-before-update-") && name.ends_with(".json")
+}
+
+fn is_before_update_settings_backup_name(name: &str) -> bool {
+    name.starts_with("settings-before-update-") && name.ends_with(".json")
+}
+
+fn sanitize_version_for_filename(ver: &str) -> String {
+    let trimmed = ver.trim().trim_start_matches(['v', 'V']);
+    let sanitized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim_matches(['_', '-']);
+    if sanitized.is_empty() {
+        "unknown".to_string()
+    } else {
+        sanitized.to_string()
+    }
+}
+
+/// Extract trailing `YYYYMMDD-HHMMSS` (plus optional `-NN` collision suffix)
+/// from `before-update` backup names so pruning orders chronologically even
+/// across version jumps like `v1.9.0` -> `v1.10.0`.
+fn before_update_sort_key(name: &str) -> String {
+    let stem = name.strip_suffix(".json").unwrap_or(name);
+    let parts: Vec<&str> = stem.split('-').collect();
+    if parts.len() >= 3 {
+        let last = parts[parts.len() - 1];
+        let prev = parts[parts.len() - 2];
+        let prev2 = parts[parts.len() - 3];
+        if last.len() == 2
+            && last.bytes().all(|b| b.is_ascii_digit())
+            && prev.len() == 6
+            && prev.bytes().all(|b| b.is_ascii_digit())
+            && prev2.len() == 8
+            && prev2.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{prev2}-{prev}-{last}");
+        }
+    }
+    if parts.len() >= 2 {
+        let last = parts[parts.len() - 1];
+        let prev = parts[parts.len() - 2];
+        if last.len() == 6
+            && last.bytes().all(|b| b.is_ascii_digit())
+            && prev.len() == 8
+            && prev.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("{prev}-{last}-00");
+        }
+    }
+    name.to_string()
+}
+
+fn prune_backups_by_key(
+    dir: &Path,
+    predicate: impl Fn(&str) -> bool,
+    key_fn: impl Fn(&str) -> String,
+    keep: usize,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if predicate(&name) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort_by(|a, b| key_fn(a).cmp(&key_fn(b)).then_with(|| a.cmp(b)));
+    if names.len() > keep {
+        let remove_count = names.len() - keep;
+        for name in names.into_iter().take(remove_count) {
+            if let Err(e) = fs::remove_file(dir.join(&name)) {
+                eprintln!("清理旧备份失败 ({name}): {e}");
+            }
+        }
+    }
+}
+
 fn prune_backups(dir: &Path, predicate: impl Fn(&str) -> bool, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -384,6 +481,135 @@ pub fn write_before_import_backup(data_dir: &Path) {
     write_before_import_backup_with_stamp(data_dir, &local_datetime_stamp());
 }
 
+fn write_single_before_update_backup(
+    data_dir: &Path,
+    backups_dir: &Path,
+    source_file: &str,
+    prefix: &str,
+    old_ver: &str,
+    new_ver: &str,
+    stamp: &str,
+) -> Result<bool, String> {
+    let source_path = data_dir.join(source_file);
+    let bytes = match fs::read(&source_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("读取更新前原文件 {source_file} 失败: {e}")),
+    };
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(false);
+    }
+
+    let mut name = format!("{prefix}-before-update-v{old_ver}-to-v{new_ver}-{stamp}.json");
+    let mut target = backups_dir.join(&name);
+    if target.exists() {
+        let seq = ARTIFACT_SEQ.fetch_add(1, Ordering::Relaxed);
+        name = format!("{prefix}-before-update-v{old_ver}-to-v{new_ver}-{stamp}-{seq:02}.json");
+        target = backups_dir.join(&name);
+    }
+    atomic_write_bytes(&target, &bytes)?;
+    Ok(true)
+}
+
+fn write_before_update_backup_with_stamp(
+    data_dir: &Path,
+    old_version: &str,
+    new_version: &str,
+    stamp: &str,
+) -> Result<(), String> {
+    let backups_dir = data_dir.join(BACKUPS_DIR);
+    let old_ver = sanitize_version_for_filename(old_version);
+    let new_ver = sanitize_version_for_filename(new_version);
+
+    let wrote_todos = write_single_before_update_backup(
+        data_dir,
+        &backups_dir,
+        TODOS_FILE,
+        "todos",
+        &old_ver,
+        &new_ver,
+        stamp,
+    )?;
+    let wrote_settings = write_single_before_update_backup(
+        data_dir,
+        &backups_dir,
+        SETTINGS_FILE,
+        "settings",
+        &old_ver,
+        &new_ver,
+        stamp,
+    )?;
+
+    if wrote_todos {
+        prune_backups_by_key(
+            &backups_dir,
+            is_before_update_todos_backup_name,
+            before_update_sort_key,
+            MAX_BEFORE_UPDATE_BACKUPS,
+        );
+    }
+    if wrote_settings {
+        prune_backups_by_key(
+            &backups_dir,
+            is_before_update_settings_backup_name,
+            before_update_sort_key,
+            MAX_BEFORE_UPDATE_BACKUPS,
+        );
+    }
+    Ok(())
+}
+
+pub fn write_before_update_backup(
+    data_dir: &Path,
+    old_version: &str,
+    new_version: &str,
+) -> Result<(), String> {
+    write_before_update_backup_with_stamp(
+        data_dir,
+        old_version,
+        new_version,
+        &local_datetime_stamp(),
+    )
+}
+
+/// Migrate `TodosData` forward to `CURRENT_TODOS_SCHEMA_VERSION`.
+/// Returns `true` if any migration modified the struct.
+/// Never downgrades data whose `version` is newer than the current build.
+pub fn migrate_todos_data(todos: &mut TodosData) -> bool {
+    let mut changed = false;
+    while todos.version < CURRENT_TODOS_SCHEMA_VERSION {
+        match todos.version {
+            0 => {
+                todos.version = 1;
+                changed = true;
+            }
+            // Future migrations:
+            // 1 => { ...; todos.version = 2; changed = true; }
+            _ => break,
+        }
+    }
+    changed
+}
+
+/// Migrate `SettingsData` forward to `CURRENT_SETTINGS_SCHEMA_VERSION`.
+/// Returns `true` if any migration modified the struct.
+/// Never downgrades data whose `version` is newer than the current build.
+pub fn migrate_settings_data(settings: &mut SettingsData) -> bool {
+    let mut changed = false;
+    while settings.version < CURRENT_SETTINGS_SCHEMA_VERSION {
+        match settings.version {
+            0 => {
+                settings.version = 1;
+                changed = true;
+            }
+            // Future migrations:
+            // 1 => { ...; settings.version = 2; changed = true; }
+            _ => break,
+        }
+    }
+    changed
+}
+
 pub fn load_todos(data_dir: &Path) -> (TodosData, Option<String>) {
     let path = data_dir.join(TODOS_FILE);
     let raw = match fs::read_to_string(&path) {
@@ -400,7 +626,26 @@ pub fn load_todos(data_dir: &Path) -> (TodosData, Option<String>) {
         }
     };
     match serde_json::from_str::<TodosData>(&raw) {
-        Ok(todos) => (todos, None),
+        Ok(mut todos) => {
+            let old_schema = todos.version;
+            if migrate_todos_data(&mut todos) {
+                match write_before_update_backup(
+                    data_dir,
+                    &format!("schema{old_schema}"),
+                    &format!("schema{}", todos.version),
+                ) {
+                    Ok(()) => {
+                        if let Err(e) = atomic_write_json(&path, &todos) {
+                            eprintln!("保存迁移后的 {TODOS_FILE} 失败: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("迁移前备份 {TODOS_FILE} 失败，跳过覆盖写入: {e}");
+                    }
+                }
+            }
+            (todos, None)
+        }
         Err(e) => {
             let copied = preserve_corrupt_copy(&path, TODOS_FILE);
             let suffix = copied
@@ -435,7 +680,26 @@ pub fn load_settings(data_dir: &Path) -> (SettingsData, Option<String>) {
         }
     };
     match serde_json::from_str::<SettingsData>(&raw) {
-        Ok(settings) => (settings, None),
+        Ok(mut settings) => {
+            let old_schema = settings.version;
+            if migrate_settings_data(&mut settings) {
+                match write_before_update_backup(
+                    data_dir,
+                    &format!("schema{old_schema}"),
+                    &format!("schema{}", settings.version),
+                ) {
+                    Ok(()) => {
+                        if let Err(e) = atomic_write_json(&path, &settings) {
+                            eprintln!("保存迁移后的 {SETTINGS_FILE} 失败: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("迁移前备份 {SETTINGS_FILE} 失败，跳过覆盖写入: {e}");
+                    }
+                }
+            }
+            (settings, None)
+        }
         Err(e) => {
             let copied = preserve_corrupt_copy(&path, SETTINGS_FILE);
             let suffix = copied
@@ -450,6 +714,25 @@ pub fn load_settings(data_dir: &Path) -> (SettingsData, Option<String>) {
 
 pub fn save_settings(data_dir: &Path, settings: &SettingsData) -> Result<(), String> {
     atomic_write_json(&data_dir.join(SETTINGS_FILE), settings)
+}
+
+/// Probe whether an existing directory is writable by creating and deleting a temp file.
+pub fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = unique_temp_path(&dir.join(".write-probe"));
+    let Ok(mut file) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    else {
+        return false;
+    };
+    let ok = file.write_all(b"ok").and_then(|_| file.flush()).is_ok();
+    drop(file);
+    let _ = fs::remove_file(&probe);
+    ok
 }
 
 fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
@@ -657,6 +940,7 @@ mod tests {
             from_date: None,
             moved_to_date: None,
             created_order: order,
+            extra: HashMap::new(),
         }
     }
 
@@ -729,6 +1013,7 @@ mod tests {
             skipped_dates: vec!["2026-12-24".to_string()],
             range_done_date: None,
             range_done_at: None,
+            extra: HashMap::new(),
         };
 
         let range_plan = PlanItem {
@@ -748,6 +1033,7 @@ mod tests {
             skipped_dates: vec![],
             range_done_date: Some("2026-12-28".to_string()),
             range_done_at: Some("18:05".to_string()),
+            extra: HashMap::new(),
         };
 
         let mut todos = TodosData::default();
@@ -806,6 +1092,7 @@ mod tests {
             skipped_dates: vec!["2026-12-23".to_string()],
             range_done_date: None,
             range_done_at: None,
+            extra: HashMap::new(),
         });
         current.plans.push(PlanItem {
             id: "p_range_local".to_string(),
@@ -824,6 +1111,7 @@ mod tests {
             skipped_dates: vec![],
             range_done_date: None,
             range_done_at: None,
+            extra: HashMap::new(),
         });
 
         let mut imp_done = HashMap::new();
@@ -847,6 +1135,7 @@ mod tests {
             skipped_dates: vec!["2026-12-23".to_string(), "2026-12-25".to_string()],
             range_done_date: None,
             range_done_at: None,
+            extra: HashMap::new(),
         });
         backup.plans.push(PlanItem {
             id: "p_range_local".to_string(),
@@ -865,6 +1154,7 @@ mod tests {
             skipped_dates: vec![],
             range_done_date: Some("2026-12-25".to_string()),
             range_done_at: Some("16:40".to_string()),
+            extra: HashMap::new(),
         });
         backup.plans.push(PlanItem {
             id: "p_new".to_string(),
@@ -883,6 +1173,7 @@ mod tests {
             skipped_dates: vec![],
             range_done_date: None,
             range_done_at: None,
+            extra: HashMap::new(),
         });
 
         atomic_write_json(&import_path, &backup).unwrap();
@@ -1086,6 +1377,233 @@ mod tests {
         assert_eq!(overwritten.days["2026-12-15"].len(), 3);
         assert_eq!(overwritten.days["2026-12-14"].len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_extra_fields_survive_roundtrip_on_all_models() {
+        let dir = temp_test_dir("extra_fields");
+        fs::create_dir_all(&dir).unwrap();
+
+        let future_todos_json = r##"{
+            "version": 9,
+            "futureTopLevel": { "nested": true },
+            "dismissedRolloverFor": {},
+            "days": {
+                "2026-12-29": [
+                    {
+                        "id": "t_future",
+                        "text": "未来版本待办",
+                        "done": false,
+                        "starred": false,
+                        "note": "",
+                        "createdOrder": 1,
+                        "futurePriority": "high",
+                        "futureTags": ["work", "urgent"]
+                    }
+                ]
+            },
+            "plans": [
+                {
+                    "id": "p_future",
+                    "kind": "repeat",
+                    "text": "未来计划",
+                    "createdDate": "2026-12-29",
+                    "createdOrder": 1,
+                    "futureColor": "#ff5500"
+                }
+            ]
+        }"##;
+        fs::write(dir.join(TODOS_FILE), future_todos_json).unwrap();
+        let (loaded_todos, err) = load_todos(&dir);
+        assert!(err.is_none());
+        // Never downgrade future schema version
+        assert_eq!(loaded_todos.version, 9);
+        assert!(loaded_todos.extra.contains_key("futureTopLevel"));
+
+        save_todos(&dir, &loaded_todos).unwrap();
+        let saved_todos_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(TODOS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved_todos_val["version"], 9);
+        assert_eq!(saved_todos_val["futureTopLevel"]["nested"], true);
+        assert_eq!(saved_todos_val["days"]["2026-12-29"][0]["futurePriority"], "high");
+        assert_eq!(saved_todos_val["days"]["2026-12-29"][0]["futureTags"][1], "urgent");
+        assert_eq!(saved_todos_val["plans"][0]["futureColor"], "#ff5500");
+
+        let future_settings_json = r#"{
+            "version": 5,
+            "themeMode": "dark",
+            "motionSpeed": 0.7,
+            "autoStart": false,
+            "autoCheckUpdate": false,
+            "ignoredUpdateVersion": "2.0.0",
+            "futureHotkey": "Ctrl+Alt+T"
+        }"#;
+        fs::write(dir.join(SETTINGS_FILE), future_settings_json).unwrap();
+        let (loaded_settings, s_err) = load_settings(&dir);
+        assert!(s_err.is_none());
+        assert_eq!(loaded_settings.version, 5);
+        assert!(!loaded_settings.auto_check_update);
+        assert_eq!(loaded_settings.ignored_update_version.as_deref(), Some("2.0.0"));
+
+        save_settings(&dir, &loaded_settings).unwrap();
+        let saved_settings_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert_eq!(saved_settings_val["version"], 5);
+        assert_eq!(saved_settings_val["autoCheckUpdate"], false);
+        assert_eq!(saved_settings_val["ignoredUpdateVersion"], "2.0.0");
+        assert_eq!(saved_settings_val["futureHotkey"], "Ctrl+Alt+T");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn before_update_backup_prunes_independently_from_daily_and_import() {
+        let dir = temp_test_dir("before_update_backups");
+        let mut todos = TodosData::default();
+        todos.days.insert(
+            "2026-12-29".to_string(),
+            vec![sample_item("t_1", "更新前待办", 1)],
+        );
+        atomic_write_json(&dir.join(TODOS_FILE), &todos).unwrap();
+        let mut settings = SettingsData::default();
+        settings.theme_mode = "dark".to_string();
+        atomic_write_json(&dir.join(SETTINGS_FILE), &settings).unwrap();
+
+        // Seed 7 daily backups and 5 before-import backups
+        for day in 1..=7 {
+            maybe_write_daily_backup_for_date(&dir, &todos, &format!("2026-12-{day:02}"));
+        }
+        for i in 1..=5 {
+            write_before_import_backup_with_stamp(&dir, &format!("20261229-1000{i:02}"));
+        }
+
+        // Write 7 before-update backups including a v1.9.0 -> v1.10.0 jump
+        let transitions = [
+            ("1.0.0", "1.1.0", "20261229-110001"),
+            ("1.1.0", "1.2.0", "20261229-110002"),
+            ("1.2.0", "1.8.0", "20261229-110003"),
+            ("1.8.0", "1.9.0", "20261229-110004"),
+            ("1.9.0", "1.10.0", "20261229-110005"),
+            ("1.10.0", "1.11.0", "20261229-110006"),
+            ("1.11.0", "2.0.0", "20261229-110007"),
+        ];
+        for (old_v, new_v, stamp) in transitions {
+            write_before_update_backup_with_stamp(&dir, old_v, new_v, stamp).unwrap();
+        }
+
+        let bdir = dir.join(BACKUPS_DIR);
+        let all_names: Vec<String> = fs::read_dir(&bdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+
+        let daily_count = all_names.iter().filter(|n| is_daily_backup_name(n)).count();
+        let import_count = all_names.iter().filter(|n| is_before_import_backup_name(n)).count();
+        let mut update_todos: Vec<String> = all_names
+            .iter()
+            .filter(|n| is_before_update_todos_backup_name(n))
+            .cloned()
+            .collect();
+        let mut update_settings: Vec<String> = all_names
+            .iter()
+            .filter(|n| is_before_update_settings_backup_name(n))
+            .cloned()
+            .collect();
+
+        update_todos.sort_by_key(|n| before_update_sort_key(n));
+        update_settings.sort_by_key(|n| before_update_sort_key(n));
+
+        assert_eq!(daily_count, MAX_DAILY_BACKUPS);
+        assert_eq!(import_count, MAX_BEFORE_IMPORT_BACKUPS);
+        assert_eq!(update_todos.len(), MAX_BEFORE_UPDATE_BACKUPS);
+        assert_eq!(update_settings.len(), MAX_BEFORE_UPDATE_BACKUPS);
+        assert_eq!(
+            update_todos.first().unwrap(),
+            "todos-before-update-v1.2.0-to-v1.8.0-20261229-110003.json"
+        );
+        assert_eq!(
+            update_todos.last().unwrap(),
+            "todos-before-update-v1.11.0-to-v2.0.0-20261229-110007.json"
+        );
+        assert_eq!(
+            update_settings.first().unwrap(),
+            "settings-before-update-v1.2.0-to-v1.8.0-20261229-110003.json"
+        );
+        assert_eq!(
+            update_settings.last().unwrap(),
+            "settings-before-update-v1.11.0-to-v2.0.0-20261229-110007.json"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrate_helpers_handle_noop_bump_and_future_versions() {
+        let mut todos = TodosData::default();
+        assert!(!migrate_todos_data(&mut todos));
+        assert_eq!(todos.version, CURRENT_TODOS_SCHEMA_VERSION);
+
+        todos.version = 0;
+        assert!(migrate_todos_data(&mut todos));
+        assert_eq!(todos.version, CURRENT_TODOS_SCHEMA_VERSION);
+
+        todos.version = 99;
+        assert!(!migrate_todos_data(&mut todos));
+        assert_eq!(todos.version, 99);
+
+        let mut settings = SettingsData::default();
+        assert!(!migrate_settings_data(&mut settings));
+        assert_eq!(settings.version, CURRENT_SETTINGS_SCHEMA_VERSION);
+
+        settings.version = 0;
+        assert!(migrate_settings_data(&mut settings));
+        assert_eq!(settings.version, CURRENT_SETTINGS_SCHEMA_VERSION);
+
+        settings.version = 42;
+        assert!(!migrate_settings_data(&mut settings));
+        assert_eq!(settings.version, 42);
+    }
+
+    #[test]
+    fn load_migrates_v0_with_before_update_backup_and_skips_corrupt() {
+        let dir = temp_test_dir("load_migrate_v0");
+        fs::create_dir_all(&dir).unwrap();
+        let v0_todos = r#"{ "version": 0, "dismissedRolloverFor": {}, "days": {}, "plans": [] }"#;
+        fs::write(dir.join(TODOS_FILE), v0_todos).unwrap();
+        let (loaded, err) = load_todos(&dir);
+        assert!(err.is_none());
+        assert_eq!(loaded.version, CURRENT_TODOS_SCHEMA_VERSION);
+
+        let bdir = dir.join(BACKUPS_DIR);
+        let has_backup = fs::read_dir(&bdir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| is_before_update_todos_backup_name(&e.file_name().to_string_lossy()));
+        assert!(has_backup);
+
+        // Persisted file should now be version 1
+        let persisted: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dir.join(TODOS_FILE)).unwrap()).unwrap();
+        assert_eq!(persisted["version"], 1);
+
+        // Corrupt settings should NOT trigger migration or overwrite
+        let corrupt = "{ bad";
+        fs::write(dir.join(SETTINGS_FILE), corrupt).unwrap();
+        let (_s, s_err) = load_settings(&dir);
+        assert!(s_err.is_some());
+        assert_eq!(fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap(), corrupt);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_dir_writable_reports_existing_dir_accurately() {
+        let dir = temp_test_dir("writable_probe");
+        assert!(!is_dir_writable(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(is_dir_writable(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }

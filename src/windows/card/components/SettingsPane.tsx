@@ -1,15 +1,43 @@
-import React from "react";
-import type { MotionSpeed, SettingsData, ThemeMode } from "../../../types/todo";
+import React, { useState } from "react";
+import type {
+  MotionSpeed,
+  SettingsData,
+  ThemeMode,
+  UpdateCheckResult,
+  UpdateProgress,
+} from "../../../types/todo";
+
+export type UpdateUiStatus =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "backing_up"
+  | "ready"
+  | "error";
 
 interface SettingsPaneProps {
   settings: SettingsData;
   dataDir: string;
   isPortable: boolean;
+  appVersion: string;
+  updateStatus: UpdateUiStatus;
+  updateInfo: UpdateCheckResult | null;
+  updateProgress: UpdateProgress | null;
+  updateError: string | null;
   onBack: () => void;
   onChangeTheme: (mode: ThemeMode) => void;
   onChangeSpeed: (speed: MotionSpeed) => void;
   onToggleAutostart: () => void;
   onToggleGuides: () => void;
+  onToggleAutoCheckUpdate: () => void;
+  onCheckUpdate: () => void;
+  onDownloadUpdate: () => void;
+  onInstallAndRestart: () => void;
+  onOpenReleasePage: () => void;
   onResetOrb: () => void;
   onPickDataDir: () => void;
   onResetDataDir: () => void;
@@ -24,11 +52,21 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   settings,
   dataDir,
   isPortable,
+  appVersion,
+  updateStatus,
+  updateInfo,
+  updateProgress,
+  updateError,
   onBack,
   onChangeTheme,
   onChangeSpeed,
   onToggleAutostart,
   onToggleGuides,
+  onToggleAutoCheckUpdate,
+  onCheckUpdate,
+  onDownloadUpdate,
+  onInstallAndRestart,
+  onOpenReleasePage,
   onResetOrb,
   onPickDataDir,
   onResetDataDir,
@@ -36,6 +74,57 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   onImportJson,
   onExportMarkdown,
 }) => {
+  const [notesOpen, setNotesOpen] = useState(false);
+
+  const effectiveIsPortable = updateInfo?.isPortable ?? isPortable;
+  const hasUpdate = Boolean(updateInfo?.hasUpdate && updateInfo?.latestVersion);
+  const readOnlyPortable = Boolean(updateInfo?.isPortable && !updateInfo?.portableWritable);
+  const isBusy =
+    updateStatus === "checking" ||
+    updateStatus === "downloading" ||
+    updateStatus === "verifying" ||
+    updateStatus === "extracting" ||
+    updateStatus === "backing_up";
+  const isTransferring =
+    updateStatus === "downloading" ||
+    updateStatus === "verifying" ||
+    updateStatus === "extracting" ||
+    updateStatus === "backing_up";
+  const progressPct = Math.max(0, Math.min(100, Math.round(updateProgress?.percent ?? 0)));
+
+  const statusDesc = (() => {
+    switch (updateStatus) {
+      case "checking":
+        return "检查中…";
+      case "up_to_date":
+        return "已是最新版本";
+      case "available":
+        return readOnlyPortable
+          ? `发现新版本 v${updateInfo?.latestVersion}（目录只读，请前往下载页）`
+          : `发现新版本 v${updateInfo?.latestVersion}`;
+      case "downloading":
+        return `下载中 ${progressPct}%`;
+      case "verifying":
+        return "校验签名…";
+      case "extracting":
+        return "解压中…";
+      case "backing_up":
+        return "备份数据…";
+      case "ready":
+        return "下载完成，等待重启";
+      case "error":
+        return updateError || "更新失败，请重试";
+      default:
+        return hasUpdate ? `发现新版本 v${updateInfo?.latestVersion}` : "点击下方按钮检查新版本";
+    }
+  })();
+
+  const showPrimaryReleaseBtn = hasUpdate && readOnlyPortable && updateStatus !== "ready";
+  const showSecondaryReleaseBtn =
+    Boolean(updateInfo?.releaseUrl) &&
+    !showPrimaryReleaseBtn &&
+    (hasUpdate || updateStatus === "error");
+
   return (
     <div className="card-view-pane settings-pane">
       <header className="settings-header">
@@ -149,6 +238,131 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               重置位置
             </button>
           </div>
+        </div>
+
+        <div className="settings-group">
+          <div className="settings-group-head">
+            <span className="settings-group-label">软件更新</span>
+            <span className={`settings-update-tag ${effectiveIsPortable ? "portable" : "installer"}`}>
+              {effectiveIsPortable ? "便携版" : "安装版"}
+            </span>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-row-title">当前版本</span>
+              <span
+                className={`settings-row-desc ${
+                  updateStatus === "error"
+                    ? "is-error"
+                    : updateStatus === "ready" || updateStatus === "available"
+                    ? "is-accent"
+                    : ""
+                }`}
+              >
+                {statusDesc}
+              </span>
+            </div>
+            <span className="settings-version-pill">v{appVersion || "1.0.0"}</span>
+          </div>
+
+          {isTransferring && (
+            <div className="settings-update-progress" aria-label={statusDesc}>
+              <div
+                className={`settings-update-progress-fill ${
+                  updateStatus === "downloading" ? "" : "is-indeterminate"
+                }`}
+                style={
+                  updateStatus === "downloading"
+                    ? { width: `${progressPct}%` }
+                    : undefined
+                }
+              />
+            </div>
+          )}
+
+          <div className="settings-row">
+            <div className="settings-row-info">
+              <span className="settings-row-title">启动时自动检查更新</span>
+              <span className="settings-row-desc">启动后静默检测并每 24 小时检查一次</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.autoCheckUpdate !== false}
+              className={`switch-btn ${settings.autoCheckUpdate !== false ? "on" : ""}`}
+              onClick={onToggleAutoCheckUpdate}
+            >
+              <span className="switch-thumb" />
+            </button>
+          </div>
+
+          <div className="settings-btn-row">
+            <button
+              type="button"
+              className="settings-action-btn"
+              disabled={isBusy}
+              onClick={onCheckUpdate}
+            >
+              {updateStatus === "checking" ? "检查中…" : "检查更新"}
+            </button>
+
+            {updateStatus === "ready" && (
+              <button
+                type="button"
+                className="settings-action-btn primary"
+                onClick={onInstallAndRestart}
+              >
+                立即重启更新
+              </button>
+            )}
+
+            {showPrimaryReleaseBtn && (
+              <button
+                type="button"
+                className="settings-action-btn primary"
+                onClick={onOpenReleasePage}
+              >
+                查看发布页
+              </button>
+            )}
+
+            {hasUpdate && !readOnlyPortable && updateStatus !== "ready" && !isTransferring && (
+              <button
+                type="button"
+                className="settings-action-btn primary"
+                onClick={onDownloadUpdate}
+              >
+                下载更新
+              </button>
+            )}
+
+            {showSecondaryReleaseBtn && (
+              <button
+                type="button"
+                className="settings-action-btn"
+                onClick={onOpenReleasePage}
+              >
+                查看发布页
+              </button>
+            )}
+          </div>
+
+          {hasUpdate && updateInfo?.notes && (
+            <div className="settings-update-notes">
+              <button
+                type="button"
+                className="settings-update-notes-toggle"
+                onClick={() => setNotesOpen((v) => !v)}
+              >
+                <span>更新日志 (v{updateInfo.latestVersion})</span>
+                <span>{notesOpen ? "▾" : "▸"}</span>
+              </button>
+              {notesOpen && (
+                <pre className="settings-update-notes-body">{updateInfo.notes}</pre>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="settings-group">

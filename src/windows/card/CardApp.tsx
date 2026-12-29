@@ -9,8 +9,13 @@ import React, {
 import { listen } from "@tauri-apps/api/event";
 import {
   applyImportJson,
+  checkUpdate,
+  downloadUpdate,
   finishHideCard,
+  getAppVersion,
   getSnapshot,
+  installAndRestartUpdate,
+  openReleasePage,
   pickDirectoryDialog,
   pickJsonImportDialog,
   previewImportJson,
@@ -59,11 +64,32 @@ import type {
   ThemeMode,
   TodoItem,
   TodosData,
+  UpdateCheckResult,
+  UpdateProgress,
 } from "../../types/todo";
 import { MiniCalendar } from "./components/MiniCalendar";
 import { PlanRuleEditor } from "./components/PlanRuleEditor";
-import { SettingsPane } from "./components/SettingsPane";
+import { SettingsPane, type UpdateUiStatus } from "./components/SettingsPane";
 import { TodoRow } from "./components/TodoRow";
+
+const AUTO_UPDATE_BOOT_DELAY_MS = 10_000;
+const AUTO_UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+
+function formatUpdateError(err: unknown): string {
+  const raw = String(err ?? "").trim();
+  if (!raw) return "更新失败，请稍后重试";
+  const cleaned = raw.replace(/^Error:\s*/i, "").trim();
+  if (/network|timeout|connect|dns|fetch|reqwest|offline|timed out/i.test(cleaned)) {
+    return "网络连接失败，请重试";
+  }
+  if (/signature|minisign|verify|校验|签名/i.test(cleaned)) {
+    return "校验失败，请前往下载页";
+  }
+  if (/permission|readonly|read-only|denied|只读|权限/i.test(cleaned)) {
+    return "目录只读，请前往下载页";
+  }
+  return cleaned.length > 22 ? `${cleaned.slice(0, 22)}…` : cleaned;
+}
 
 const CELEBRATION_QUOTES = [
   {
@@ -179,6 +205,17 @@ export const CardApp: React.FC = () => {
   });
   const [dataDir, setDataDir] = useState("");
   const [isPortable, setIsPortable] = useState(false);
+
+  // Dual-mode auto-update state
+  const [appVersion, setAppVersion] = useState("");
+  const [updateStatus, setUpdateStatus] = useState<UpdateUiStatus>("idle");
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateBarDismissed, setUpdateBarDismissed] = useState(false);
+  const updateStatusRef = useRef<UpdateUiStatus>("idle");
+  updateStatusRef.current = updateStatus;
+  const hasAutoCheckedOnBootRef = useRef(false);
 
   const [todayKey, setTodayKey] = useState<string>(() => formatDateKey(new Date()));
   const [currentDate, setCurrentDate] = useState<string>(() => formatDateKey(new Date()));
@@ -705,9 +742,87 @@ export const CardApp: React.FC = () => {
     [canPersistTodos, showToast]
   );
 
+  // Fetch app version and listen to update progress events
+  useEffect(() => {
+    let mounted = true;
+    let unlistenProgress: (() => void) | null = null;
+
+    void getAppVersion()
+      .then((ver) => {
+        if (mounted && ver) setAppVersion(ver);
+      })
+      .catch(() => {
+        // Ignore version lookup error during early startup race
+      });
+
+    void listen<UpdateProgress>("update:progress", (e) => {
+      if (!mounted) return;
+      const payload = e.payload;
+      setUpdateProgress(payload);
+      switch (payload.stage) {
+        case "checking":
+          setUpdateStatus("checking");
+          break;
+        case "downloading":
+          setUpdateStatus("downloading");
+          setUpdateError(null);
+          setUpdateBarDismissed(false);
+          break;
+        case "verifying":
+          setUpdateStatus("verifying");
+          setUpdateError(null);
+          setUpdateBarDismissed(false);
+          break;
+        case "extracting":
+          setUpdateStatus("extracting");
+          setUpdateError(null);
+          setUpdateBarDismissed(false);
+          break;
+        case "backing_up":
+          setUpdateStatus("backing_up");
+          setUpdateError(null);
+          setUpdateBarDismissed(false);
+          break;
+        case "ready":
+          setUpdateStatus("ready");
+          setUpdateError(null);
+          setUpdateBarDismissed(false);
+          break;
+        case "error":
+          setUpdateStatus("error");
+          setUpdateError(formatUpdateError(payload.message));
+          setUpdateBarDismissed(false);
+          break;
+      }
+    })
+      .then((u) => {
+        if (mounted) {
+          unlistenProgress = u;
+        } else {
+          u();
+        }
+      })
+      .catch(() => {
+        // Ignore listener registration failure outside Tauri runtime
+      });
+
+    return () => {
+      mounted = false;
+      if (unlistenProgress) unlistenProgress();
+    };
+  }, []);
+
+  const canPersistSettings = useCallback((): boolean => {
+    return (
+      hasLoadedSnapshotRef.current &&
+      loadStatusRef.current === "ready" &&
+      !settingsLoadErrorRef.current
+    );
+  }, []);
+
   const persistSettings = useCallback(
     (updater: (prev: SettingsData) => SettingsData, toastMsg?: string): Promise<boolean> => {
-      if (!hasLoadedSnapshotRef.current || loadStatusRef.current !== "ready" || settingsLoadErrorRef.current) {
+      if (!canPersistSettings()) {
         showToast("设置未正常加载，已暂停保存以防覆盖原文件", { variant: "error" });
         return Promise.resolve(false);
       }
@@ -742,8 +857,171 @@ export const CardApp: React.FC = () => {
           inFlightSettingsCountRef.current = Math.max(0, inFlightSettingsCountRef.current - 1);
         });
     },
+    [canPersistSettings, showToast]
+  );
+
+  const runUpdateCheck = useCallback(
+    async (manual: boolean) => {
+      const cur = updateStatusRef.current;
+      if (
+        cur === "checking" ||
+        cur === "downloading" ||
+        cur === "verifying" ||
+        cur === "extracting" ||
+        cur === "backing_up"
+      ) {
+        return;
+      }
+      const prevStatus = cur;
+      setUpdateStatus("checking");
+      if (manual) {
+        setUpdateError(null);
+      }
+      try {
+        const res = await checkUpdate(manual);
+        setUpdateInfo(res);
+        if (res.hasUpdate && res.latestVersion) {
+          setUpdateStatus("available");
+          setUpdateError(null);
+          const ignored =
+            latestSettingsRef.current.ignoredUpdateVersion === res.latestVersion;
+          setUpdateBarDismissed(!manual && ignored);
+          if (manual) {
+            showToast(`发现新版本 v${res.latestVersion}`);
+          }
+        } else {
+          setUpdateStatus("up_to_date");
+          setUpdateError(null);
+          setUpdateBarDismissed(true);
+          if (manual) {
+            showToast("已是最新版本");
+          }
+        }
+      } catch (err) {
+        if (manual) {
+          const msg = formatUpdateError(err);
+          setUpdateStatus("error");
+          setUpdateError(msg);
+          setUpdateBarDismissed(false);
+        } else {
+          // Swallow silent auto-check errors quietly on offline startup
+          setUpdateStatus(
+            prevStatus === "available" || prevStatus === "ready" ? prevStatus : "idle"
+          );
+        }
+      }
+    },
     [showToast]
   );
+
+  // Schedule silent auto-update check: 10s after snapshot load, then every 24h
+  useEffect(() => {
+    if (loadStatus !== "ready" || settings.autoCheckUpdate === false) {
+      return;
+    }
+
+    let bootTimer: number | null = null;
+    if (!hasAutoCheckedOnBootRef.current) {
+      bootTimer = window.setTimeout(() => {
+        hasAutoCheckedOnBootRef.current = true;
+        if (latestSettingsRef.current.autoCheckUpdate !== false) {
+          void runUpdateCheck(false);
+        }
+      }, AUTO_UPDATE_BOOT_DELAY_MS);
+    }
+
+    const dailyTimer = window.setInterval(() => {
+      if (latestSettingsRef.current.autoCheckUpdate !== false) {
+        void runUpdateCheck(false);
+      }
+    }, AUTO_UPDATE_INTERVAL_MS);
+
+    return () => {
+      if (bootTimer !== null) window.clearTimeout(bootTimer);
+      window.clearInterval(dailyTimer);
+    };
+  }, [loadStatus, settings.autoCheckUpdate, runUpdateCheck]);
+
+  const handleOpenReleasePage = useCallback(() => {
+    const url = updateInfo?.releaseUrl;
+    if (!url) return;
+    void openReleasePage(url).catch((err) => {
+      showToast(`打开下载页失败：${String(err)}`, { variant: "error" });
+    });
+  }, [showToast, updateInfo?.releaseUrl]);
+
+  const handleDownloadUpdate = useCallback(() => {
+    if (!updateInfo) return;
+    if (updateInfo.isPortable && !updateInfo.portableWritable) {
+      handleOpenReleasePage();
+      return;
+    }
+    const cur = updateStatusRef.current;
+    if (
+      cur === "checking" ||
+      cur === "downloading" ||
+      cur === "verifying" ||
+      cur === "extracting" ||
+      cur === "backing_up"
+    ) {
+      return;
+    }
+    setUpdateStatus("downloading");
+    setUpdateProgress({
+      stage: "downloading",
+      percent: 0,
+      downloaded: 0,
+      total: null,
+      message: null,
+    });
+    setUpdateError(null);
+    setUpdateBarDismissed(false);
+
+    void downloadUpdate()
+      .then((res) => {
+        setUpdateInfo(res);
+        setUpdateStatus("ready");
+        setUpdateError(null);
+        setUpdateBarDismissed(false);
+      })
+      .catch((err) => {
+        const msg = formatUpdateError(err);
+        setUpdateStatus("error");
+        setUpdateError(msg);
+        setUpdateBarDismissed(false);
+      });
+  }, [handleOpenReleasePage, updateInfo]);
+
+  const handleInstallAndRestart = useCallback(() => {
+    if (inFlightTodosCountRef.current > 0 || inFlightSettingsCountRef.current > 0) {
+      showToast("正在保存数据，请稍候再重启", { variant: "error" });
+      return;
+    }
+    // Note: Respects settingsLoadError gracefully — does not persist settings before restart
+    void installAndRestartUpdate().catch((err) => {
+      const msg = formatUpdateError(err);
+      setUpdateStatus("error");
+      setUpdateError(msg);
+      setUpdateBarDismissed(false);
+      showToast(`启动更新失败：${msg}`, { variant: "error" });
+    });
+  }, [showToast]);
+
+  const handleIgnoreUpdateVersion = useCallback(() => {
+    setUpdateBarDismissed(true);
+    const ver = updateInfo?.latestVersion;
+    if (ver && canPersistSettings()) {
+      void persistSettings((prev) => ({ ...prev, ignoredUpdateVersion: ver }));
+    }
+  }, [canPersistSettings, persistSettings, updateInfo?.latestVersion]);
+
+  const handleToggleAutoCheckUpdate = useCallback(() => {
+    const nextVal = latestSettingsRef.current.autoCheckUpdate === false;
+    void persistSettings(
+      (prev) => ({ ...prev, autoCheckUpdate: nextVal }),
+      nextVal ? "已开启自动检查更新" : "已关闭自动检查更新"
+    );
+  }, [persistSettings]);
 
   const handleRetryLoadSnapshot = useCallback(async () => {
     if (isRetryingLoad) return;
@@ -2853,6 +3131,11 @@ export const CardApp: React.FC = () => {
             settings={settings}
             dataDir={dataDir}
             isPortable={isPortable}
+            appVersion={appVersion}
+            updateStatus={updateStatus}
+            updateInfo={updateInfo}
+            updateProgress={updateProgress}
+            updateError={updateError}
             onBack={() => setView("todos")}
             onChangeTheme={(mode) =>
               persistSettings((prev) => ({ ...prev, themeMode: mode }))
@@ -2883,6 +3166,11 @@ export const CardApp: React.FC = () => {
                 anyActive ? "已关闭新手引导气泡" : "已重新开启新手引导气泡"
               );
             }}
+            onToggleAutoCheckUpdate={handleToggleAutoCheckUpdate}
+            onCheckUpdate={() => void runUpdateCheck(true)}
+            onDownloadUpdate={handleDownloadUpdate}
+            onInstallAndRestart={handleInstallAndRestart}
+            onOpenReleasePage={handleOpenReleasePage}
             onResetOrb={() => {
               void resetOrbPosition()
                 .then(() => showToast("已重置悬浮球至右侧默认位置"))
@@ -3010,6 +3298,166 @@ export const CardApp: React.FC = () => {
             )}
           </div>
         </div>
+
+        {/* In-Card Footer Slot Update Bar (Scheme B, lower priority than active Toast) */}
+        {(() => {
+          const isBarStage =
+            updateStatus === "available" ||
+            updateStatus === "downloading" ||
+            updateStatus === "verifying" ||
+            updateStatus === "extracting" ||
+            updateStatus === "backing_up" ||
+            updateStatus === "ready" ||
+            (updateStatus === "error" && Boolean(updateError));
+          const showUpdateBar =
+            !toast && view !== "settings" && !updateBarDismissed && isBarStage;
+          const readOnlyPortable = Boolean(
+            updateInfo?.isPortable && !updateInfo?.portableWritable
+          );
+          const pct = Math.max(
+            0,
+            Math.min(100, Math.round(updateProgress?.percent ?? 0))
+          );
+          const latestVer = updateInfo?.latestVersion || "";
+          const isTransferring =
+            updateStatus === "downloading" ||
+            updateStatus === "verifying" ||
+            updateStatus === "extracting" ||
+            updateStatus === "backing_up";
+          const useReleaseOnError =
+            readOnlyPortable ||
+            Boolean(
+              updateInfo?.releaseUrl &&
+                /校验|签名|只读|权限/.test(updateError || "")
+            );
+
+          let barVariantClass = "is-info";
+          let barLabel = "";
+          if (updateStatus === "available") {
+            barVariantClass = "is-info";
+            barLabel = `发现新版本 v${latestVer}`;
+          } else if (updateStatus === "downloading") {
+            barVariantClass = "is-info";
+            barLabel = `下载中 ${pct}%`;
+          } else if (updateStatus === "verifying") {
+            barVariantClass = "is-info";
+            barLabel = "校验签名…";
+          } else if (updateStatus === "extracting") {
+            barVariantClass = "is-info";
+            barLabel = "解压中…";
+          } else if (updateStatus === "backing_up") {
+            barVariantClass = "is-info";
+            barLabel = "备份数据…";
+          } else if (updateStatus === "ready") {
+            barVariantClass = "is-ready";
+            barLabel = latestVer ? `v${latestVer} 已就绪` : "更新已就绪";
+          } else if (updateStatus === "error") {
+            barVariantClass = "is-error";
+            barLabel = updateError || "更新失败，请重试";
+          }
+
+          return (
+            <div
+              className={`card-update-bar ${barVariantClass} ${showUpdateBar ? "show" : ""}`}
+              role={updateStatus === "error" ? "alert" : "status"}
+            >
+              <span className="card-toast-dot" aria-hidden="true" />
+              <span className="card-update-text" title={barLabel}>
+                {barLabel}
+              </span>
+
+              {isTransferring && (
+                <div className="card-update-track" aria-hidden="true">
+                  <div
+                    className={`card-update-fill ${
+                      updateStatus === "downloading" ? "" : "is-indeterminate"
+                    }`}
+                    style={
+                      updateStatus === "downloading"
+                        ? { width: `${pct}%` }
+                        : undefined
+                    }
+                  />
+                </div>
+              )}
+
+              {updateStatus === "available" && (
+                <div className="card-update-actions">
+                  {readOnlyPortable ? (
+                    <button
+                      type="button"
+                      className="update-action-btn primary"
+                      onClick={handleOpenReleasePage}
+                    >
+                      下载页
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="update-action-btn primary"
+                      onClick={handleDownloadUpdate}
+                    >
+                      更新
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="update-action-btn ghost"
+                    onClick={handleIgnoreUpdateVersion}
+                  >
+                    忽略
+                  </button>
+                </div>
+              )}
+
+              {updateStatus === "ready" && (
+                <div className="card-update-actions">
+                  <button
+                    type="button"
+                    className="update-action-btn ready"
+                    onClick={handleInstallAndRestart}
+                  >
+                    立即重启
+                  </button>
+                </div>
+              )}
+
+              {updateStatus === "error" && (
+                <div className="card-update-actions">
+                  {useReleaseOnError && updateInfo?.releaseUrl ? (
+                    <button
+                      type="button"
+                      className="update-action-btn error"
+                      onClick={handleOpenReleasePage}
+                    >
+                      下载页
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="update-action-btn error"
+                      onClick={() => {
+                        if (updateInfo?.hasUpdate) handleDownloadUpdate();
+                        else void runUpdateCheck(true);
+                      }}
+                    >
+                      重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="update-dismiss-btn"
+                    title="关闭提示"
+                    aria-label="关闭提示"
+                    onClick={() => setUpdateBarDismissed(true)}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* In-Card Footer Slot Toast (Scheme B) */}
         {(() => {

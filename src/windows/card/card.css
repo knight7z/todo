@@ -2056,6 +2056,343 @@ body.theme-dark .card-toast.is-error .card-toast-progress {
 }
 
 /* ==========================================================================
+   In-Card Footer Slot Update Bar (Scheme B: solid surface, lower priority than toast)
+   ========================================================================== */
+.card-update-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 94;
+  min-height: 42px;
+  padding: 7px 14px;
+  background: #eef5ff;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.3;
+  border-top: 1px solid rgba(0, 103, 192, 0.28);
+  border-bottom-left-radius: var(--card-radius);
+  border-bottom-right-radius: var(--card-radius);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(100%);
+  transition:
+    transform calc(220ms * var(--motion-scale)) var(--ease-out-expo),
+    opacity calc(160ms * var(--motion-scale)) ease;
+}
+
+.card-update-bar.show {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+body.theme-dark .card-update-bar.is-info {
+  background: #1d1b36;
+  border-top-color: rgba(167, 139, 250, 0.36);
+  color: var(--text-primary);
+}
+
+.card-update-bar.is-ready {
+  background: #ecfdf5;
+  border-top-color: rgba(16, 185, 129, 0.34);
+  color: #065f46;
+}
+
+body.theme-dark .card-update-bar.is-ready {
+  background: #102a22;
+  border-top-color: rgba(52, 211, 153, 0.38);
+  color: #6ee7b7;
+}
+
+.card-update-bar.is-ready .card-toast-dot {
+  background: #059669;
+}
+
+body.theme-dark .card-update-bar.is-ready .card-toast-dot {
+  background: #34d399;
+}
+
+.card-update-bar.is-error {
+  background: #fef2f2;
+  border-top-color: rgba(239, 68, 68, 0.34);
+  color: #b91c1c;
+}
+
+body.theme-dark .card-update-bar.is-error {
+  background: #3b131d;
+  border-top-color: rgba(248, 113, 113, 0.48);
+  color: #fecaca;
+}
+
+.card-update-bar.is-error .card-toast-dot {
+  background: #ef4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.45);
+}
+
+body.theme-dark .card-update-bar.is-error .card-toast-dot {
+  background: #f87171;
+  box-shadow: 0 0 6px rgba(248, 113, 113, 0.55);
+}
+
+.card-update-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-update-track {
+  width: 92px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+body.theme-dark .card-update-track {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.card-update-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+
+.card-update-fill.is-indeterminate {
+  width: 42%;
+  animation: updateBarSlide 1.15s var(--ease-in-out) infinite;
+}
+
+@keyframes updateBarSlide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(250%); }
+}
+
+.card-update-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.update-action-btn {
+  appearance: none;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 140ms ease, transform 140ms ease, filter 140ms ease;
+}
+
+.update-action-btn:hover {
+  filter: brightness(0.95);
+}
+
+body.theme-dark .update-action-btn:hover {
+  filter: brightness(1.16);
+}
+
+.update-action-btn:active {
+  transform: scale(0.94);
+}
+
+.update-action-btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-contrast);
+}
+
+.update-action-btn.ghost {
+  background: transparent;
+  border-color: var(--divider);
+  color: var(--text-secondary);
+}
+
+.update-action-btn.ready {
+  background: #059669;
+  border-color: transparent;
+  color: #ffffff;
+}
+
+body.theme-dark .update-action-btn.ready {
+  background: #34d399;
+  color: #052e1e;
+}
+
+.update-action-btn.error {
+  border-color: rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.14);
+  color: #b91c1c;
+}
+
+body.theme-dark .update-action-btn.error {
+  border-color: rgba(248, 113, 113, 0.48);
+  background: rgba(248, 113, 113, 0.22);
+  color: #fecaca;
+}
+
+.update-dismiss-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.65;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 14px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 140ms ease, background 140ms ease;
+}
+
+.update-dismiss-btn:hover {
+  opacity: 1;
+  background: var(--surface-hover);
+}
+
+/* ==========================================================================
+   Settings Pane: Software Update Group
+   ========================================================================== */
+.settings-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.settings-update-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.settings-update-tag.installer {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.settings-update-tag.portable {
+  background: var(--range-bg);
+  color: var(--range-fg);
+}
+
+.settings-version-pill {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--text-secondary);
+  background: var(--surface-muted);
+  border: 1px solid var(--divider);
+  padding: 2.5px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.settings-row-desc.is-accent {
+  color: var(--accent);
+  font-weight: 550;
+}
+
+.settings-row-desc.is-error {
+  color: var(--overdue-fg);
+  font-weight: 550;
+}
+
+.settings-update-progress {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+
+.settings-update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+
+.settings-update-progress-fill.is-indeterminate {
+  width: 38%;
+  animation: updateBarSlide 1.15s var(--ease-in-out) infinite;
+}
+
+.settings-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.settings-update-notes {
+  border-top: 1px dashed var(--divider);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-update-notes-toggle {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 2px;
+  cursor: pointer;
+}
+
+.settings-update-notes-toggle:hover {
+  color: var(--text-primary);
+}
+
+.settings-update-notes-body {
+  background: var(--input-bg);
+  border: 1px solid var(--divider);
+  border-radius: 8px;
+  padding: 8px 9px;
+  font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  max-height: 110px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar) transparent;
+}
+
+/* ==========================================================================
    Multi-Mode Add Bar (Scheme A), Plan Rule Editor & Plans Drawer
    ========================================================================== */
 .plan-nav-btn {

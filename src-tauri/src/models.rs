@@ -19,6 +19,8 @@ pub struct TodoItem {
     pub moved_to_date: Option<String>,
     #[serde(default)]
     pub created_order: i64,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +54,8 @@ pub struct PlanItem {
     pub range_done_date: Option<String>,
     #[serde(default)]
     pub range_done_at: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,10 +69,16 @@ pub struct TodosData {
     pub days: HashMap<String, Vec<TodoItem>>,
     #[serde(default)]
     pub plans: Vec<PlanItem>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 fn default_version() -> u32 {
     1
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for TodosData {
@@ -78,6 +88,7 @@ impl Default for TodosData {
             dismissed_rollover_for: HashMap::new(),
             days: HashMap::new(),
             plans: Vec::new(),
+            extra: HashMap::new(),
         }
     }
 }
@@ -93,6 +104,8 @@ pub struct OrbPosition {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsData {
+    #[serde(default = "default_version")]
+    pub version: u32,
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String,
     #[serde(default = "default_motion_speed")]
@@ -107,6 +120,12 @@ pub struct SettingsData {
     pub seen_start_guide: bool,
     #[serde(default)]
     pub seen_close_guide: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    #[serde(default)]
+    pub ignored_update_version: Option<String>,
+    #[serde(flatten, default)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 fn default_theme_mode() -> String {
@@ -120,6 +139,7 @@ fn default_motion_speed() -> f64 {
 impl Default for SettingsData {
     fn default() -> Self {
         Self {
+            version: 1,
             theme_mode: default_theme_mode(),
             motion_speed: default_motion_speed(),
             auto_start: false,
@@ -127,6 +147,9 @@ impl Default for SettingsData {
             orb_position: None,
             seen_start_guide: false,
             seen_close_guide: false,
+            auto_check_update: true,
+            ignored_update_version: None,
+            extra: HashMap::new(),
         }
     }
 }
@@ -170,4 +193,29 @@ pub struct AppSnapshot {
     pub todos_load_error: Option<String>,
     #[serde(default)]
     pub settings_load_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub has_update: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+    pub is_portable: bool,
+    pub portable_writable: bool,
+    pub release_url: String,
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressPayload {
+    /// "checking" | "downloading" | "verifying" | "extracting" | "backing_up" | "ready" | "error"
+    pub stage: String,
+    pub percent: f64,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub message: Option<String>,
 }

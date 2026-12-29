@@ -49,6 +49,7 @@ export type ThemeMode = "light" | "dark" | "system";
 export type MotionSpeed = 0.35 | 0.45 | 0.55 | 1.0;
 
 export interface SettingsData {
+  version?: number;
   themeMode: ThemeMode;
   motionSpeed: MotionSpeed;
   autoStart: boolean;
@@ -56,6 +57,37 @@ export interface SettingsData {
   orbPosition: OrbPosition | null;
   seenStartGuide: boolean;
   seenCloseGuide: boolean;
+  autoCheckUpdate?: boolean;
+  ignoredUpdateVersion?: string | null;
+}
+
+export interface UpdateCheckResult {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion?: string | null;
+  notes?: string | null;
+  pubDate?: string | null;
+  isPortable: boolean;
+  portableWritable: boolean;
+  releaseUrl: string;
+  downloadUrl?: string | null;
+}
+
+export type UpdateStage =
+  | "checking"
+  | "downloading"
+  | "verifying"
+  | "extracting"
+  | "backing_up"
+  | "ready"
+  | "error";
+
+export interface UpdateProgress {
+  stage: UpdateStage;
+  percent: number;
+  downloaded: number;
+  total?: number | null;
+  message?: string | null;
 }
 
 export interface CardLayoutInfo {

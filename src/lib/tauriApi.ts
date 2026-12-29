@@ -7,6 +7,7 @@ import type {
   OrbPosition,
   SettingsData,
   TodosData,
+  UpdateCheckResult,
 } from "../types/todo";
 
 export async function getSnapshot(): Promise<AppSnapshot> {
@@ -90,6 +91,26 @@ export async function resetOrbPosition(): Promise<OrbPosition> {
 
 export async function triggerOrbCelebrate(): Promise<void> {
   return invoke<void>("trigger_orb_celebrate_cmd");
+}
+
+export async function getAppVersion(): Promise<string> {
+  return invoke<string>("get_app_version_cmd");
+}
+
+export async function checkUpdate(manual: boolean): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_update_cmd", { manual });
+}
+
+export async function downloadUpdate(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("download_update_cmd");
+}
+
+export async function installAndRestartUpdate(): Promise<void> {
+  return invoke<void>("install_and_restart_cmd");
+}
+
+export async function openReleasePage(url: string): Promise<void> {
+  return invoke<void>("open_release_page_cmd", { url });
 }
 
 async function withDialogGuard<T>(fn: () => Promise<T>): Promise<T> {

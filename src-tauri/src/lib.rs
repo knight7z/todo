@@ -1,5 +1,6 @@
 mod models;
 mod storage;
+mod updater;
 mod window_mgr;
 
 use models::{AppSnapshot, ImportPreview, OrbPosition, SettingsData, TodosData};
@@ -412,7 +413,10 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            updater::cleanup_old_exe_backup();
             let paths = storage::resolve_data_dir(app.handle())?;
             if let Err(e) = std::fs::create_dir_all(&paths.data_dir) {
                 eprintln!("创建数据目录失败 ({}): {e}", paths.data_dir.display());
@@ -444,6 +448,7 @@ pub fn run() {
             };
             // Register managed state as early as possible so early WebView2 IPC calls never miss it
             app.manage(runtime);
+            app.manage(updater::UpdateState::default());
 
             let state = app.state::<AppRuntimeState>();
             {
@@ -626,6 +631,11 @@ pub fn run() {
             finish_orb_drag_cmd,
             reset_orb_position_cmd,
             trigger_orb_celebrate_cmd,
+            updater::get_app_version_cmd,
+            updater::check_update_cmd,
+            updater::download_update_cmd,
+            updater::install_and_restart_cmd,
+            updater::open_release_page_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Todo application");
