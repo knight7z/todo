@@ -286,13 +286,14 @@ export const OrbApp: React.FC = () => {
     ? `数据加载异常：${loadError || todosLoadError || settingsLoadError}（点击打开卡片重试）`
     : undefined;
 
-  // Compute pending / done / overdue counts for today using Scheme 3 unified stats
-  const { pendingCount, isAllDone, hasOverdue } = useMemo(() => {
+  // Compute pending / done / overdue / due-today counts for today using Scheme 3 unified stats
+  const { pendingCount, isAllDone, hasDueToday, hasOverdue } = useMemo(() => {
     const todayItems = todos.days[todayKey] || [];
     const stats = computeDayStats(todayItems, todos.plans, todayKey, todayKey);
     return {
       pendingCount: stats.countedPending,
       isAllDone: !hasTodosError && stats.allDone,
+      hasDueToday: !hasTodosError && stats.hasDueToday,
       hasOverdue: !hasTodosError && stats.hasOverdue,
     };
   }, [todos, todayKey, hasTodosError]);
@@ -754,7 +755,9 @@ export const OrbApp: React.FC = () => {
             </span>
           )}
           <div
-            className={`manga-bubble ${hasOverdue ? "is-overdue" : ""}`}
+            className={`manga-bubble ${
+              hasOverdue ? "is-overdue" : hasDueToday ? "is-due-today" : ""
+            }`}
             aria-hidden={!showCompactBubble}
           >
             <div

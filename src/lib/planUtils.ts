@@ -16,6 +16,7 @@ export interface VisiblePlanEntry {
   kind: PlanKind;
   done: boolean;
   doneAt: string | null;
+  isDueToday: boolean;
   isOverdue: boolean;
   overdueDays: number;
   label: string;
@@ -27,6 +28,7 @@ export interface DayStats {
   activeRangeCount: number;
   totalCount: number;
   allDone: boolean;
+  hasDueToday: boolean;
   hasOverdue: boolean;
   progressPct: number;
   visiblePlans: VisiblePlanEntry[];
@@ -37,6 +39,7 @@ export type DisplayRow =
       source: "todo";
       key: string;
       item: TodoItem;
+      isDueToday: false;
       isOverdue: false;
       starred: boolean;
       createdOrder: number;
@@ -46,6 +49,7 @@ export type DisplayRow =
       source: "plan";
       key: string;
       entry: VisiblePlanEntry;
+      isDueToday: boolean;
       isOverdue: boolean;
       starred: boolean;
       createdOrder: number;
@@ -141,6 +145,7 @@ export function getVisiblePlanEntriesForDay(
         kind: "repeat",
         done: Boolean(plan.doneDates && Object.prototype.hasOwnProperty.call(plan.doneDates, viewDate)),
         doneAt,
+        isDueToday: false,
         isOverdue: false,
         overdueDays: 0,
         label: formatPlanRuleLabel(plan),
@@ -153,6 +158,7 @@ export function getVisiblePlanEntriesForDay(
             kind: "range",
             done: true,
             doneAt: plan.rangeDoneAt ?? null,
+            isDueToday: false,
             isOverdue: false,
             overdueDays: 0,
             label: formatPlanRuleLabel(plan),
@@ -168,6 +174,7 @@ export function getVisiblePlanEntriesForDay(
           kind: "range",
           done: false,
           doneAt: null,
+          isDueToday: viewDate === plan.endDate,
           isOverdue: false,
           overdueDays: 0,
           label: formatPlanRuleLabel(plan),
@@ -178,6 +185,7 @@ export function getVisiblePlanEntriesForDay(
           kind: "range",
           done: false,
           doneAt: null,
+          isDueToday: false,
           isOverdue: true,
           overdueDays: Math.max(1, diffDays(todayKey, plan.endDate)),
           label: formatPlanRuleLabel(plan),
@@ -200,6 +208,7 @@ export function computeDayStats(
   let countedPending = 0;
   let countedDone = 0;
   let activeRangeCount = 0;
+  let hasDueToday = false;
   let hasOverdue = false;
 
   for (const t of dayTodos) {
@@ -220,6 +229,9 @@ export function computeDayStats(
       } else if (entry.isOverdue) {
         countedPending += 1;
         hasOverdue = true;
+      } else if (entry.isDueToday) {
+        countedPending += 1;
+        hasDueToday = true;
       } else {
         activeRangeCount += 1;
       }
@@ -236,13 +248,14 @@ export function computeDayStats(
     activeRangeCount,
     totalCount,
     allDone,
+    hasDueToday,
     hasOverdue,
     progressPct,
     visiblePlans,
   };
 }
 
-/** 混排排序（方案 3）：已逾期区间 > 标星 > 其余（同级按 createdOrder 升序） */
+/** 混排排序：已逾期区间 > 今日截止区间 > 标星 > 其余（同级按 createdOrder 升序） */
 export function buildSortedDisplayRows(
   dayTodos: TodoItem[],
   visiblePlans: VisiblePlanEntry[]
@@ -255,6 +268,7 @@ export function buildSortedDisplayRows(
       source: "todo",
       key: item.id,
       item,
+      isDueToday: false,
       isOverdue: false,
       starred: Boolean(item.starred),
       createdOrder: item.createdOrder || 0,
@@ -269,6 +283,7 @@ export function buildSortedDisplayRows(
       source: "plan",
       key: `plan:${entry.plan.id}`,
       entry,
+      isDueToday: entry.isDueToday,
       isOverdue: entry.isOverdue,
       starred: Boolean(entry.plan.starred),
       createdOrder: entry.plan.createdOrder || 0,
@@ -280,6 +295,7 @@ export function buildSortedDisplayRows(
 
   activeRows.sort((a, b) => {
     if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
+    if (a.isDueToday !== b.isDueToday) return a.isDueToday ? -1 : 1;
     if (a.starred !== b.starred) return a.starred ? -1 : 1;
     return a.createdOrder - b.createdOrder;
   });

@@ -2,7 +2,7 @@ use crate::models::{BootstrapConfig, ImportPreview, SettingsData, TodoItem, Todo
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager};
@@ -15,6 +15,7 @@ const BACKUPS_DIR: &str = "backups";
 const MAX_DAILY_BACKUPS: usize = 7;
 const MAX_BEFORE_IMPORT_BACKUPS: usize = 5;
 const MAX_BEFORE_UPDATE_BACKUPS: usize = 5;
+pub const MAX_READ_TEXT_BYTES: u64 = 10 * 1024 * 1024;
 
 pub const CURRENT_TODOS_SCHEMA_VERSION: u32 = 1;
 pub const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 1;
@@ -819,6 +820,204 @@ pub fn preview_import_file(file_path: &Path) -> Result<ImportPreview, String> {
     })
 }
 
+pub fn read_text_file(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => "文件不存在".to_string(),
+        _ => format!("无法访问文件: {e}"),
+    })?;
+    if meta.is_dir() {
+        return Err("所选路径是目录，请选择文本文件".to_string());
+    }
+    if meta.len() > MAX_READ_TEXT_BYTES {
+        return Err("文件过大（超过 10 MiB 上限），已取消读取".to_string());
+    }
+    let file = fs::File::open(path).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => "文件不存在".to_string(),
+        _ => format!("打开文件失败: {e}"),
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_READ_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取文件失败: {e}"))?;
+    if bytes.len() as u64 > MAX_READ_TEXT_BYTES {
+        return Err("文件过大（超过 10 MiB 上限），已取消读取".to_string());
+    }
+    String::from_utf8(bytes).map_err(|e| format!("文件不是有效的 UTF-8 文本: {e}"))
+}
+
+type PlanSignature = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn plan_signature(plan: &crate::models::PlanItem) -> PlanSignature {
+    (
+        plan.kind.clone(),
+        plan.text.trim().to_string(),
+        plan.created_date.clone(),
+        plan.repeat_freq.clone(),
+        plan.start_date.clone(),
+        plan.end_date.clone(),
+    )
+}
+
+pub fn merge_todos_data(
+    current: &TodosData,
+    incoming: &TodosData,
+    dedup_by_text: bool,
+) -> TodosData {
+    let mut merged = current.clone();
+    for (day, &dismissed) in &incoming.dismissed_rollover_for {
+        if dismissed {
+            merged.dismissed_rollover_for.insert(day.clone(), true);
+        }
+    }
+
+    for (day, items) in &incoming.days {
+        let entry = merged.days.entry(day.clone()).or_default();
+        let mut index_by_id: HashMap<String, usize> = entry
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.id.clone(), idx))
+            .collect();
+        let mut seen_sigs: HashSet<(String, Option<String>)> = entry
+            .iter()
+            .map(|t| (t.text.trim().to_string(), t.from_date.clone()))
+            .collect();
+        let mut index_by_text: HashMap<String, usize> = if dedup_by_text {
+            entry
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| (t.text.trim().to_string(), idx))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut max_order = entry.iter().map(|t| t.created_order).max().unwrap_or(0);
+
+        for item in items {
+            let trimmed_text = item.text.trim().to_string();
+            let sig = (trimmed_text.clone(), item.from_date.clone());
+
+            if dedup_by_text {
+                let matched_idx = index_by_id
+                    .get(&item.id)
+                    .copied()
+                    .or_else(|| index_by_text.get(&trimmed_text).copied());
+                if let Some(idx) = matched_idx {
+                    // Preserve existing local item progress; only fill missing metadata.
+                    let existing = &mut entry[idx];
+                    if existing.note.trim().is_empty() && !item.note.trim().is_empty() {
+                        existing.note = item.note.clone();
+                    }
+                    if !existing.starred && item.starred {
+                        existing.starred = true;
+                    }
+                    continue;
+                }
+            } else if index_by_id.contains_key(&item.id) || seen_sigs.contains(&sig) {
+                continue;
+            }
+
+            let mut cloned = item.clone();
+            if cloned.created_order <= 0 {
+                max_order += 1;
+                cloned.created_order = max_order;
+            } else {
+                max_order = max_order.max(cloned.created_order);
+            }
+            let new_idx = entry.len();
+            index_by_id.insert(cloned.id.clone(), new_idx);
+            seen_sigs.insert(sig);
+            if dedup_by_text {
+                index_by_text.insert(trimmed_text, new_idx);
+            }
+            entry.push(cloned);
+        }
+    }
+
+    // Merge plans by id (and normalized signature when dedup_by_text is true).
+    let mut plan_index_by_id: HashMap<String, usize> = merged
+        .plans
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| (p.id.clone(), idx))
+        .collect();
+    let mut plan_index_by_sig: HashMap<PlanSignature, usize> = if dedup_by_text {
+        merged
+            .plans
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| (plan_signature(p), idx))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut max_plan_order = merged
+        .plans
+        .iter()
+        .map(|p| p.created_order)
+        .max()
+        .unwrap_or(0);
+
+    for imp_plan in &incoming.plans {
+        let sig = plan_signature(imp_plan);
+        let matched_idx = plan_index_by_id.get(&imp_plan.id).copied().or_else(|| {
+            if dedup_by_text {
+                plan_index_by_sig.get(&sig).copied()
+            } else {
+                None
+            }
+        });
+
+        if let Some(idx) = matched_idx {
+            let existing = &mut merged.plans[idx];
+            for (k, v) in &imp_plan.done_dates {
+                existing.done_dates.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            let mut seen_skipped: HashSet<String> =
+                existing.skipped_dates.iter().cloned().collect();
+            for d in &imp_plan.skipped_dates {
+                if seen_skipped.insert(d.clone()) {
+                    existing.skipped_dates.push(d.clone());
+                }
+            }
+            if existing.range_done_date.is_none() && imp_plan.range_done_date.is_some() {
+                existing.range_done_date = imp_plan.range_done_date.clone();
+                existing.range_done_at = imp_plan.range_done_at.clone();
+            }
+            if dedup_by_text {
+                if existing.note.trim().is_empty() && !imp_plan.note.trim().is_empty() {
+                    existing.note = imp_plan.note.clone();
+                }
+                if !existing.starred && imp_plan.starred {
+                    existing.starred = true;
+                }
+            }
+        } else {
+            let mut cloned = imp_plan.clone();
+            if cloned.created_order <= 0 {
+                max_plan_order += 1;
+                cloned.created_order = max_plan_order;
+            } else {
+                max_plan_order = max_plan_order.max(cloned.created_order);
+            }
+            let idx = merged.plans.len();
+            plan_index_by_id.insert(cloned.id.clone(), idx);
+            if dedup_by_text {
+                plan_index_by_sig.insert(sig, idx);
+            }
+            merged.plans.push(cloned);
+        }
+    }
+
+    merged
+}
+
 pub fn import_todos_file(
     file_path: &Path,
     mode: &str,
@@ -832,85 +1031,7 @@ pub fn import_todos_file(
         return Ok(imported);
     }
 
-    // Merge mode: deduplicate by id and (normalized text + fromDate) per day
-    let mut merged = current.clone();
-    for (day, dismissed) in imported.dismissed_rollover_for {
-        if dismissed {
-            merged.dismissed_rollover_for.insert(day, true);
-        }
-    }
-
-    for (day, items) in imported.days {
-        let entry = merged.days.entry(day).or_default();
-        let mut seen_ids: HashSet<String> = entry.iter().map(|t| t.id.clone()).collect();
-        let mut seen_sigs: HashSet<(String, Option<String>)> = entry
-            .iter()
-            .map(|t| (t.text.trim().to_string(), t.from_date.clone()))
-            .collect();
-        let mut max_order = entry.iter().map(|t| t.created_order).max().unwrap_or(0);
-
-        for mut item in items {
-            let sig = (item.text.trim().to_string(), item.from_date.clone());
-            if seen_ids.contains(&item.id) || seen_sigs.contains(&sig) {
-                continue;
-            }
-            if item.created_order <= 0 {
-                max_order += 1;
-                item.created_order = max_order;
-            } else {
-                max_order = max_order.max(item.created_order);
-            }
-            seen_ids.insert(item.id.clone());
-            seen_sigs.insert(sig);
-            entry.push(item);
-        }
-    }
-
-    // Merge plans by id: merge done_dates, skipped_dates union, and range_done_date if missing locally
-    let mut plan_index_by_id: HashMap<String, usize> = merged
-        .plans
-        .iter()
-        .enumerate()
-        .map(|(idx, p)| (p.id.clone(), idx))
-        .collect();
-    let mut max_plan_order = merged
-        .plans
-        .iter()
-        .map(|p| p.created_order)
-        .max()
-        .unwrap_or(0);
-
-    for mut imp_plan in imported.plans {
-        if let Some(&idx) = plan_index_by_id.get(&imp_plan.id) {
-            let existing = &mut merged.plans[idx];
-            for (k, v) in imp_plan.done_dates {
-                existing.done_dates.entry(k).or_insert(v);
-            }
-            let mut seen_skipped: HashSet<String> =
-                existing.skipped_dates.iter().cloned().collect();
-            for d in imp_plan.skipped_dates {
-                if seen_skipped.insert(d.clone()) {
-                    existing.skipped_dates.push(d);
-                }
-            }
-            if existing.range_done_date.is_none() && imp_plan.range_done_date.is_some() {
-                existing.range_done_date = imp_plan.range_done_date;
-                existing.range_done_at = imp_plan.range_done_at;
-            }
-        } else {
-            if imp_plan.created_order <= 0 {
-                max_plan_order += 1;
-                imp_plan.created_order = max_plan_order;
-            } else {
-                max_plan_order = max_plan_order.max(imp_plan.created_order);
-            }
-            let idx = merged.plans.len();
-            plan_index_by_id.insert(imp_plan.id.clone(), idx);
-            merged.plans.push(imp_plan);
-        }
-    }
-
-    Ok(merged)
+    Ok(merge_todos_data(current, &imported, false))
 }
 
 #[allow(dead_code)]
@@ -1605,5 +1726,134 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         assert!(is_dir_writable(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_file_validates_utf8_dir_missing_and_size_cap() {
+        let dir = temp_test_dir("read_text_file");
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid = dir.join("note.md");
+        fs::write(&valid, "# 复盘\n- [ ] 完成测试\n").unwrap();
+        assert_eq!(read_text_file(&valid).unwrap(), "# 复盘\n- [ ] 完成测试\n");
+
+        let missing = dir.join("missing.md");
+        assert!(read_text_file(&missing).unwrap_err().contains("不存在"));
+
+        assert!(read_text_file(&dir).unwrap_err().contains("目录"));
+
+        let bad_utf8 = dir.join("bad.md");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_text_file(&bad_utf8).unwrap_err().contains("UTF-8"));
+
+        let oversized = dir.join("big.md");
+        let f = fs::File::create(&oversized).unwrap();
+        f.set_len(MAX_READ_TEXT_BYTES + 1).unwrap();
+        assert!(read_text_file(&oversized).unwrap_err().contains("过大"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_todos_data_dedup_by_text_preserves_progress_fills_note_and_dedups_plans() {
+        use crate::models::PlanItem;
+
+        let mut current = TodosData::default();
+        let mut local_item = sample_item("local_1", "整理周报", 1);
+        local_item.done = true;
+        local_item.done_at = Some("10:30".to_string());
+        local_item.note = String::new();
+        let mut local_with_note = sample_item("local_2", "提交报销", 2);
+        local_with_note.note = "已有本地备注".to_string();
+        current.days.insert(
+            "2026-12-29".to_string(),
+            vec![local_item, local_with_note],
+        );
+
+        let mut local_plan_done = HashMap::new();
+        local_plan_done.insert("2026-12-28".to_string(), "09:00".to_string());
+        current.plans.push(PlanItem {
+            id: "plan_local".to_string(),
+            kind: "repeat".to_string(),
+            text: "每日复盘".to_string(),
+            note: String::new(),
+            starred: false,
+            created_date: "2026-12-20".to_string(),
+            created_order: 1,
+            repeat_freq: Some("daily".to_string()),
+            repeat_weekdays: vec![],
+            repeat_month_day: None,
+            start_date: None,
+            end_date: None,
+            done_dates: local_plan_done,
+            skipped_dates: vec!["2026-12-27".to_string()],
+            range_done_date: None,
+            range_done_at: None,
+            extra: HashMap::new(),
+        });
+
+        let mut incoming = TodosData::default();
+        let mut md_dup_1 = sample_item("md_1", "  整理周报  ", 1);
+        md_dup_1.done = false; // must NOT clobber local done=true
+        md_dup_1.starred = true;
+        md_dup_1.note = "补充的备注".to_string();
+        md_dup_1.from_date = Some("2026-12-28".to_string());
+
+        let mut md_dup_2 = sample_item("md_2", "提交报销", 2);
+        md_dup_2.note = "不应覆盖已有备注".to_string();
+
+        let md_new = sample_item("md_3", "新增任务", 0);
+        let md_new_dup = sample_item("md_4", " 新增任务 ", 0); // dup inside incoming itself
+        incoming.days.insert(
+            "2026-12-29".to_string(),
+            vec![md_dup_1, md_dup_2, md_new, md_new_dup],
+        );
+
+        let mut inc_plan_done = HashMap::new();
+        inc_plan_done.insert("2026-12-28".to_string(), "11:00".to_string()); // keep local 09:00
+        inc_plan_done.insert("2026-12-29".to_string(), "21:00".to_string()); // merge in
+        incoming.plans.push(PlanItem {
+            id: "plan_md_new_id".to_string(), // different ID, same signature
+            kind: "repeat".to_string(),
+            text: " 每日复盘 ".to_string(),
+            note: "计划备注".to_string(),
+            starred: true,
+            created_date: "2026-12-20".to_string(),
+            created_order: 1,
+            repeat_freq: Some("daily".to_string()),
+            repeat_weekdays: vec![],
+            repeat_month_day: None,
+            start_date: None,
+            end_date: None,
+            done_dates: inc_plan_done,
+            skipped_dates: vec!["2026-12-27".to_string(), "2026-12-26".to_string()],
+            range_done_date: None,
+            range_done_at: None,
+            extra: HashMap::new(),
+        });
+
+        let merged = merge_todos_data(&current, &incoming, true);
+        let items = &merged.days["2026-12-29"];
+        assert_eq!(items.len(), 3);
+        assert!(items[0].done);
+        assert_eq!(items[0].done_at.as_deref(), Some("10:30"));
+        assert_eq!(items[0].note, "补充的备注");
+        assert!(items[0].starred);
+        assert_eq!(items[1].note, "已有本地备注");
+        assert_eq!(items[2].text, "新增任务");
+        assert_eq!(items[2].created_order, 3);
+
+        // Repeating the exact same merge should produce zero duplicates
+        let merged_twice = merge_todos_data(&merged, &incoming, true);
+        assert_eq!(merged_twice.days["2026-12-29"].len(), 3);
+        assert_eq!(merged_twice.plans.len(), 1);
+
+        let plan = &merged.plans[0];
+        assert_eq!(plan.id, "plan_local");
+        assert_eq!(plan.done_dates.get("2026-12-28").map(String::as_str), Some("09:00"));
+        assert_eq!(plan.done_dates.get("2026-12-29").map(String::as_str), Some("21:00"));
+        assert_eq!(plan.skipped_dates, vec!["2026-12-27", "2026-12-26"]);
+        assert_eq!(plan.note, "计划备注");
+        assert!(plan.starred);
     }
 }

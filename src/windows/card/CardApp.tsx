@@ -9,6 +9,7 @@ import React, {
 import { listen } from "@tauri-apps/api/event";
 import {
   applyImportJson,
+  applyImportTodos,
   checkUpdate,
   downloadUpdate,
   finishHideCard,
@@ -18,7 +19,9 @@ import {
   openReleasePage,
   pickDirectoryDialog,
   pickJsonImportDialog,
+  pickMarkdownImportDialog,
   previewImportJson,
+  readTextFile,
   requestCloseCard,
   resetOrbPosition,
   resizeCardHeight,
@@ -32,7 +35,6 @@ import {
   writeTextFile,
 } from "../../lib/tauriApi";
 import {
-  buildMarkdownForDay,
   formatDateKey,
   formatShortMD,
   formatTimeNow,
@@ -43,6 +45,11 @@ import {
   speedToScale,
   uid,
 } from "../../lib/dateUtils";
+import {
+  buildMarkdownExport,
+  parseMarkdownToTodos,
+  type MdExportScope,
+} from "../../lib/markdownUtils";
 import {
   buildSortedDisplayRows,
   computeDayStats,
@@ -285,10 +292,18 @@ export const CardApp: React.FC = () => {
   const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [isRetryingLoad, setIsRetryingLoad] = useState(false);
 
-  const [mdModalContent, setMdModalContent] = useState<string | null>(null);
+  const [mdModalOpen, setMdModalOpen] = useState(false);
+  const [mdScope, setMdScope] = useState<MdExportScope>("day");
+  const [mdRangeStart, setMdRangeStart] = useState(() =>
+    shiftDateKey(formatDateKey(new Date()), -6)
+  );
+  const [mdRangeEnd, setMdRangeEnd] = useState(() => formatDateKey(new Date()));
   const [importPrompt, setImportPrompt] = useState<{
+    source: "json" | "md";
     path: string;
     preview: ImportPreview;
+    parsedData?: TodosData;
+    warnings?: string[];
   } | null>(null);
   const [toast, setToast] = useState<{
     seq: number;
@@ -1173,7 +1188,7 @@ export const CardApp: React.FC = () => {
         if (
           isEditableTarget ||
           importPrompt ||
-          mdModalContent !== null ||
+          mdModalOpen ||
           Boolean(todosLoadError) ||
           loadStatus !== "ready"
         ) {
@@ -1189,8 +1204,8 @@ export const CardApp: React.FC = () => {
       if (e.key !== "Escape") return;
       if (importPrompt) {
         setImportPrompt(null);
-      } else if (mdModalContent !== null) {
-        setMdModalContent(null);
+      } else if (mdModalOpen) {
+        setMdModalOpen(false);
       } else if (isModeDropdownOpen) {
         setIsModeDropdownOpen(false);
       } else if (addMode !== "single") {
@@ -1222,7 +1237,7 @@ export const CardApp: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     importPrompt,
-    mdModalContent,
+    mdModalOpen,
     isModeDropdownOpen,
     addMode,
     deleteConfirmPlanId,
@@ -2069,21 +2084,34 @@ export const CardApp: React.FC = () => {
   }, [searchQuery, todos.days]);
 
   // Export & Import flows
-  const handleExportMarkdown = async () => {
-    const md = buildMarkdownForDay(currentDate, dayItems, dayStats.visiblePlans);
-    setMdModalContent(md);
+  const mdExport = useMemo(() => {
+    if (!mdModalOpen) return null;
+    return buildMarkdownExport(todos, {
+      scope: mdScope,
+      currentDate,
+      startDate: mdRangeStart,
+      endDate: mdRangeEnd,
+      todayKey,
+    });
+  }, [mdModalOpen, todos, mdScope, currentDate, mdRangeStart, mdRangeEnd, todayKey]);
+
+  const handleExportMarkdown = () => {
+    setMdScope("day");
+    setMdRangeEnd(currentDate);
+    setMdRangeStart(shiftDateKey(currentDate, -6));
+    setMdModalOpen(true);
   };
 
   const handleSaveMarkdownFile = async () => {
-    if (!mdModalContent) return;
+    if (!mdExport || mdExport.error || !mdExport.markdown) return;
     try {
       const path = await saveExportDialog(
-        `todo-${currentDate}.md`,
+        mdExport.fileName || `todo-${currentDate}.md`,
         "Markdown 文件",
         ["md"]
       );
       if (!path) return;
-      await writeTextFile(path, mdModalContent);
+      await writeTextFile(path, mdExport.markdown);
       showToast("Markdown 复盘已保存");
     } catch (err) {
       showToast(`保存 Markdown 失败：${String(err)}`, { variant: "error" });
@@ -2110,16 +2138,45 @@ export const CardApp: React.FC = () => {
       const path = await pickJsonImportDialog();
       if (!path) return;
       const preview = await previewImportJson(path);
-      setImportPrompt({ path, preview });
+      setImportPrompt({ source: "json", path, preview });
     } catch (err) {
       showToast(`读取备份失败：${String(err)}`, { variant: "error" });
     }
   };
 
+  const handleStartImportMarkdown = async () => {
+    try {
+      const path = await pickMarkdownImportDialog();
+      if (!path) return;
+      const raw = await readTextFile(path);
+      const { data, preview, warnings } = parseMarkdownToTodos(raw, currentDate);
+      setImportPrompt({
+        source: "md",
+        path,
+        preview,
+        parsedData: data,
+        warnings,
+      });
+    } catch (err) {
+      showToast(`解析 Markdown 失败：${String(err)}`, { variant: "error" });
+    }
+  };
+
   const handleConfirmImport = async (mode: "overwrite" | "merge") => {
     if (!importPrompt) return;
+    if (mode === "merge" && todosLoadErrorRef.current) {
+      showToast("数据加载异常，已暂停合并导入以防覆盖原有文件", { variant: "error" });
+      return;
+    }
     try {
-      const next = await applyImportJson(importPrompt.path, mode);
+      const next =
+        importPrompt.source === "md"
+          ? await applyImportTodos(
+              importPrompt.parsedData!,
+              mode,
+              mode === "merge"
+            )
+          : await applyImportJson(importPrompt.path, mode);
       latestTodosRef.current = next;
       lastSavedTodosRef.current = next;
       setTodos(next);
@@ -2131,10 +2188,19 @@ export const CardApp: React.FC = () => {
         setDrawerEditingPlanId(null);
         setDrawerEditDraft(null);
       }
+      const source = importPrompt.source;
       setImportPrompt(null);
-      showToast(mode === "overwrite" ? "已整体覆盖恢复备份" : "已按日期去重合并备份");
+      showToast(
+        source === "md"
+          ? mode === "overwrite"
+            ? "已从 Markdown 覆盖恢复"
+            : "已从 Markdown 按日期合并去重"
+          : mode === "overwrite"
+          ? "已整体覆盖恢复备份"
+          : "已按日期去重合并备份"
+      );
     } catch (err) {
-      showToast(`导入备份失败：${String(err)}`, { variant: "error" });
+      showToast(`导入失败：${String(err)}`, { variant: "error" });
     }
   };
 
@@ -2187,7 +2253,7 @@ export const CardApp: React.FC = () => {
       <section
         ref={cardRef}
         className={`todo-card ${isOpen ? "is-open" : ""} ${
-          view === "settings" || mdModalContent !== null || importPrompt !== null
+          view === "settings" || mdModalOpen || importPrompt !== null
             ? "needs-tall"
             : ""
         } ${isToolsMenuOpen || isModeDropdownOpen ? "has-dropdown" : ""}`}
@@ -2465,6 +2531,10 @@ export const CardApp: React.FC = () => {
                           plan.kind === "range" &&
                           !plan.rangeDoneDate &&
                           Boolean(plan.endDate && todayKey > plan.endDate);
+                        const isDueTodayPlan =
+                          plan.kind === "range" &&
+                          !plan.rangeDoneDate &&
+                          Boolean(plan.endDate && todayKey === plan.endDate);
                         const isEditingThis = drawerEditingPlanId === plan.id;
 
                         return (
@@ -2483,6 +2553,9 @@ export const CardApp: React.FC = () => {
                                   </span>
                                   {isOverduePlan && (
                                     <span className="meta-badge plan-overdue-tag">已逾期</span>
+                                  )}
+                                  {isDueTodayPlan && (
+                                    <span className="meta-badge plan-due-today-tag">今日截止</span>
                                   )}
                                 </div>
                               </div>
@@ -3183,56 +3256,128 @@ export const CardApp: React.FC = () => {
             onExportJson={handleExportJson}
             onImportJson={handleStartImportJson}
             onExportMarkdown={handleExportMarkdown}
+            onImportMarkdown={handleStartImportMarkdown}
           />
         </div>
 
-        {/* Markdown Export Modal */}
+        {/* Markdown Export Modal (3-mode: day / all / range) */}
         <div
-          className={`card-modal-backdrop ${mdModalContent !== null ? "open" : ""}`}
+          className={`card-modal-backdrop ${mdModalOpen ? "open" : ""}`}
           onClick={(e) => {
-            if (e.target === e.currentTarget) setMdModalContent(null);
+            if (e.target === e.currentTarget) setMdModalOpen(false);
           }}
         >
-          <div className="card-modal-box">
+          <div className="card-modal-box md-modal-card">
             <div className="modal-head">
-              <span>Markdown 复盘 · {currentDate}</span>
+              <span>
+                {mdScope === "day"
+                  ? `Markdown 复盘 · ${currentDate}`
+                  : mdScope === "all"
+                  ? "Markdown 复盘 · 全部记录"
+                  : "Markdown 复盘 · 日期区间"}
+              </span>
               <button
                 type="button"
                 className="icon-btn"
-                onClick={() => setMdModalContent(null)}
+                onClick={() => setMdModalOpen(false)}
               >
                 ×
               </button>
             </div>
-            <pre className="modal-pre">{mdModalContent || ""}</pre>
+
+            <div className="md-scope-tabs" role="tablist" aria-label="导出范围">
+              {(
+                [
+                  { id: "day", label: "当天" },
+                  { id: "all", label: "全部" },
+                  { id: "range", label: "日期区间" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={mdScope === opt.id}
+                  className={`md-scope-tab ${mdScope === opt.id ? "active" : ""}`}
+                  onClick={() => setMdScope(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {mdScope === "range" && (
+              <div className="md-range-row">
+                <input
+                  type="date"
+                  value={mdRangeStart}
+                  onChange={(e) => setMdRangeStart(e.target.value)}
+                  aria-label="开始日期"
+                />
+                <span className="md-range-sep">~</span>
+                <input
+                  type="date"
+                  value={mdRangeEnd}
+                  onChange={(e) => setMdRangeEnd(e.target.value)}
+                  aria-label="结束日期"
+                />
+              </div>
+            )}
+
+            {mdExport?.error ? (
+              <div className="md-range-error" role="alert">
+                {mdExport.error}
+              </div>
+            ) : (
+              mdExport && (
+                <div className="md-stats-line">
+                  <span>
+                    共 {mdExport.stats.days} 天 · {mdExport.stats.items} 条待办
+                    {mdExport.stats.plans > 0
+                      ? ` · ${mdExport.stats.plans} 条计划`
+                      : ""}
+                  </span>
+                  <span className="md-filename-hint" title={mdExport.fileName}>
+                    {mdExport.fileName}
+                  </span>
+                </div>
+              )
+            )}
+
+            <pre className="modal-pre md-modal-pre">
+              {mdExport?.error ? "" : mdExport?.markdown || ""}
+            </pre>
+
             <div className="modal-foot">
               <button
                 type="button"
                 className="settings-action-btn"
+                disabled={Boolean(mdExport?.error) || !mdExport?.markdown}
                 onClick={async () => {
-                  if (!mdModalContent) return;
+                  if (!mdExport?.markdown || mdExport.error) return;
                   try {
-                    await navigator.clipboard.writeText(mdModalContent);
+                    await navigator.clipboard.writeText(mdExport.markdown);
                     showToast("已复制到剪贴板");
                   } catch (err) {
                     showToast(`复制失败：${String(err)}`, { variant: "error" });
                   }
                 }}
               >
-                复制文本
+                复制全文
               </button>
               <button
                 type="button"
                 className="settings-action-btn primary"
+                disabled={Boolean(mdExport?.error) || !mdExport?.markdown}
                 onClick={handleSaveMarkdownFile}
               >
-                保存为 .md 文件
+                保存 .md 文件
               </button>
             </div>
           </div>
         </div>
 
-        {/* JSON Import 2-Choice Confirmation Modal */}
+        {/* Unified Import 2-Choice Confirmation Modal (JSON & Markdown) */}
         <div
           className={`card-modal-backdrop ${importPrompt ? "open" : ""}`}
           onClick={(e) => {
@@ -3241,7 +3386,11 @@ export const CardApp: React.FC = () => {
         >
           <div className="card-modal-box">
             <div className="modal-head">
-              <span>选择 JSON 导入方式</span>
+              <span>
+                {importPrompt?.source === "md"
+                  ? "选择 Markdown 导入方式"
+                  : "选择 JSON 导入方式"}
+              </span>
               <button
                 type="button"
                 className="icon-btn"
@@ -3253,7 +3402,8 @@ export const CardApp: React.FC = () => {
             {importPrompt && (
               <>
                 <p className="modal-desc">
-                  已读取备份文件（包含 <strong>{importPrompt.preview.totalDays}</strong>{" "}
+                  已解析{importPrompt.source === "md" ? " Markdown 文件" : "备份文件"}
+                  （包含 <strong>{importPrompt.preview.totalDays}</strong>{" "}
                   天、共 <strong>{importPrompt.preview.totalItems}</strong>{" "}
                   条记录
                   {(importPrompt.preview.totalPlans ?? 0) > 0 && (
@@ -3263,15 +3413,33 @@ export const CardApp: React.FC = () => {
                   )}
                   ）。请选择如何处理现有待办数据：
                 </p>
+                {importPrompt.warnings && importPrompt.warnings.length > 0 && (
+                  <div className="import-warning-list">
+                    {importPrompt.warnings.map((w, idx) => (
+                      <div key={idx} className="import-warning-item">
+                        {w}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div className="modal-choice-list">
                   <button
                     type="button"
                     className="modal-choice-btn"
+                    disabled={Boolean(todosLoadError)}
                     onClick={() => handleConfirmImport("merge")}
                   >
-                    <div className="modal-choice-title">按日期与条目去重合并（推荐）</div>
+                    <div className="modal-choice-title">
+                      {importPrompt.source === "md"
+                        ? "按日期合并去重（推荐）"
+                        : "按日期与条目去重合并（推荐）"}
+                    </div>
                     <div className="modal-choice-sub">
-                      保留现有记录，仅补充备份中不存在的日期或条目
+                      {todosLoadError
+                        ? "当前数据加载异常，已暂停合并导入以防覆盖原文件"
+                        : importPrompt.source === "md"
+                        ? "保留现有记录，按同日标题去重并补充缺失备注"
+                        : "保留现有记录，仅补充备份中不存在的日期或条目"}
                     </div>
                   </button>
                   <button
@@ -3279,9 +3447,15 @@ export const CardApp: React.FC = () => {
                     className="modal-choice-btn"
                     onClick={() => handleConfirmImport("overwrite")}
                   >
-                    <div className="modal-choice-title">整体覆盖恢复</div>
+                    <div className="modal-choice-title">
+                      {importPrompt.source === "md"
+                        ? "覆盖恢复（自动备份原数据）"
+                        : "整体覆盖恢复"}
+                    </div>
                     <div className="modal-choice-sub">
-                      用备份文件中的全部记录替换当前本地数据
+                      {importPrompt.source === "md"
+                        ? "自动备份当前数据后，用导入内容替换全部本地记录"
+                        : "用备份文件中的全部记录替换当前本地数据"}
                     </div>
                   </button>
                 </div>

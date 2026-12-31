@@ -456,6 +456,22 @@ body.theme-dark .manga-bubble.is-overdue {
   --bubble-shadow: drop-shadow(0 2px 8px rgba(248, 113, 113, 0.48));
 }
 
+.manga-bubble.is-due-today {
+  --bubble-top: #f59e0b;
+  --bubble-bot: #d97706;
+  --bubble-stroke: #ffffff;
+  --bubble-text: #ffffff;
+  --bubble-shadow: drop-shadow(0 2px 6px rgba(217, 119, 6, 0.42));
+}
+
+body.theme-dark .manga-bubble.is-due-today {
+  --bubble-top: #fbbf24;
+  --bubble-bot: #d97706;
+  --bubble-stroke: #1e1b38;
+  --bubble-text: #ffffff;
+  --bubble-shadow: drop-shadow(0 2px 8px rgba(251, 191, 36, 0.45));
+}
+
 .orb-error-badge {
   position: absolute;
   top: -2px;

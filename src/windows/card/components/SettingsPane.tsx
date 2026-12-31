@@ -44,6 +44,7 @@ interface SettingsPaneProps {
   onExportJson: () => void;
   onImportJson: () => void;
   onExportMarkdown: () => void;
+  onImportMarkdown: () => void;
 }
 
 const SPEED_OPTIONS: MotionSpeed[] = [0.35, 0.45, 0.55, 1.0];
@@ -73,6 +74,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
   onExportJson,
   onImportJson,
   onExportMarkdown,
+  onImportMarkdown,
 }) => {
   const [notesOpen, setNotesOpen] = useState(false);
 
@@ -395,7 +397,7 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
 
         <div className="settings-group">
           <div className="settings-group-label">备份与导出</div>
-          <div className="settings-btn-row">
+          <div className="settings-btn-grid">
             <button
               type="button"
               className="settings-action-btn"
@@ -416,6 +418,13 @@ export const SettingsPane: React.FC<SettingsPaneProps> = ({
               onClick={onExportMarkdown}
             >
               导出 Markdown 复盘
+            </button>
+            <button
+              type="button"
+              className="settings-action-btn"
+              onClick={onImportMarkdown}
+            >
+              导入 Markdown...
             </button>
           </div>
         </div>

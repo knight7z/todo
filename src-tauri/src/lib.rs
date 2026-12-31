@@ -216,6 +216,55 @@ fn apply_import_json_cmd(
 }
 
 #[tauri::command]
+fn apply_import_todos_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntimeState>,
+    data: TodosData,
+    mode: String,
+    dedup_by_text: Option<bool>,
+) -> Result<TodosData, String> {
+    if mode != "overwrite" && mode != "merge" {
+        return Err(format!("不支持的导入模式: {mode}"));
+    }
+    let (saved, snapshot_after_clear) = {
+        let _io = state.io_lock.lock().unwrap();
+        let had_load_err = state.todos_load_error.lock().unwrap().is_some();
+        if mode != "overwrite" && had_load_err {
+            return Err("数据加载异常，已暂停合并导入以防覆盖原有文件".to_string());
+        }
+        let next = if mode == "overwrite" {
+            data
+        } else {
+            let cur = state.todos.lock().unwrap().clone();
+            storage::merge_todos_data(&cur, &data, dedup_by_text.unwrap_or(false))
+        };
+        let dir = state.data_dir.lock().unwrap().clone();
+        if mode == "overwrite" {
+            storage::write_before_import_backup(&dir);
+        }
+        storage::save_todos(&dir, &next)?;
+        *state.todos.lock().unwrap() = next.clone();
+        let snap = if mode == "overwrite" && had_load_err {
+            *state.todos_load_error.lock().unwrap() = None;
+            Some(build_snapshot(&state))
+        } else {
+            None
+        };
+        (next, snap)
+    };
+    let _ = app.emit("app:todos-updated", &saved);
+    if let Some(snap) = snapshot_after_clear {
+        let _ = app.emit("app:snapshot-updated", &snap);
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn read_text_file_cmd(path: String) -> Result<String, String> {
+    storage::read_text_file(&PathBuf::from(&path))
+}
+
+#[tauri::command]
 fn write_text_file_cmd(path: String, content: String) -> Result<(), String> {
     storage::atomic_write_text(&PathBuf::from(&path), &content)
 }
@@ -617,6 +666,8 @@ pub fn run() {
             set_custom_data_dir_cmd,
             preview_import_json_cmd,
             apply_import_json_cmd,
+            apply_import_todos_cmd,
+            read_text_file_cmd,
             write_text_file_cmd,
             set_dialog_busy,
             toggle_card_from_orb,

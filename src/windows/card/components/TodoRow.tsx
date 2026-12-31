@@ -85,6 +85,7 @@ export const TodoRow: React.FC<TodoRowProps> = ({
   const cancelEditRef = useRef(false);
 
   const isPlan = Boolean(planEntry);
+  const isDueToday = Boolean(planEntry?.isDueToday);
   const isOverdue = Boolean(planEntry?.isOverdue);
 
   useEffect(() => {
@@ -111,6 +112,7 @@ export const TodoRow: React.FC<TodoRowProps> = ({
     isStriking ? "striking" : "",
     item.starred && !item.done ? "is-starred" : "",
     isOverdue && !item.done ? "is-overdue" : "",
+    isDueToday && !isOverdue && !item.done ? "is-due-today" : "",
     isPlan ? `is-plan is-plan-${planEntry!.kind}` : "",
     item.movedToDate ? "is-moved" : "",
     isEditing ? "is-editing" : "",
@@ -251,6 +253,11 @@ export const TodoRow: React.FC<TodoRowProps> = ({
               {planEntry && planEntry.isOverdue && !item.done && (
                 <span className="meta-badge plan-overdue-tag">
                   ⚠ 已逾期 {planEntry.overdueDays} 天
+                </span>
+              )}
+              {planEntry && planEntry.isDueToday && !planEntry.isOverdue && !item.done && (
+                <span className="meta-badge plan-due-today-tag">
+                  今日截止
                 </span>
               )}
               {item.fromDate && (

@@ -1,5 +1,5 @@
 import type { MotionSpeed, ThemeMode, TodoItem } from "../types/todo";
-import type { VisiblePlanEntry } from "./planUtils";
+export { buildMarkdownForDay } from "./markdownUtils";
 
 export function formatDateKey(d: Date): string {
   const y = d.getFullYear();
@@ -59,57 +59,4 @@ export function sortActiveItems(items: TodoItem[]): TodoItem[] {
     if (a.starred !== b.starred) return a.starred ? -1 : 1;
     return (a.createdOrder || 0) - (b.createdOrder || 0);
   });
-}
-
-export function buildMarkdownForDay(
-  dateKey: string,
-  items: TodoItem[],
-  planEntries: VisiblePlanEntry[] = []
-): string {
-  const activeTodos = sortActiveItems(items.filter((t) => !t.done));
-  const doneTodos = items.filter((t) => t.done);
-
-  const activePlans = planEntries.filter((p) => !p.done);
-  const donePlans = planEntries.filter((p) => p.done);
-
-  const activeLines = [
-    ...activePlans
-      .sort((a, b) => {
-        if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
-        if (a.plan.starred !== b.plan.starred) return a.plan.starred ? -1 : 1;
-        return (a.plan.createdOrder || 0) - (b.plan.createdOrder || 0);
-      })
-      .map((entry) => {
-        const tag = entry.isOverdue
-          ? ` *(${entry.label} · 已逾期 ${entry.overdueDays} 天)*`
-          : ` *(${entry.label})*`;
-        const note = entry.plan.note ? `\n  > ${entry.plan.note}` : "";
-        return `- [ ] ${entry.plan.starred ? "⭐ " : ""}${entry.plan.text}${tag}${note}`;
-      }),
-    ...activeTodos.map(
-      (t) =>
-        `- [ ] ${t.starred ? "⭐ " : ""}${t.text}${
-          t.movedToDate ? ` *(已转入 ${t.movedToDate})*` : ""
-        }${t.note ? `\n  > ${t.note}` : ""}`
-    ),
-  ];
-
-  const doneLines = [
-    ...donePlans.map(
-      (entry) =>
-        `- [x] ~~${entry.plan.text}~~ *(${entry.label})*${entry.doneAt ? ` (${entry.doneAt})` : ""}`
-    ),
-    ...doneTodos.map((t) => `- [x] ~~${t.text}~~${t.doneAt ? ` (${t.doneAt})` : ""}`),
-  ];
-
-  const lines = [
-    `# ${dateKey} (${formatWeekday(dateKey)}) 待办复盘`,
-    "",
-    "## 待办",
-    ...(activeLines.length ? activeLines : ["- （无）"]),
-    "",
-    "## 已办",
-    ...(doneLines.length ? doneLines : ["- （无）"]),
-  ];
-  return lines.join("\n");
 }

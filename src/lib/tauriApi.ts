@@ -41,6 +41,18 @@ export async function applyImportJson(
   return invoke<TodosData>("apply_import_json_cmd", { path, mode });
 }
 
+export async function applyImportTodos(
+  data: TodosData,
+  mode: "overwrite" | "merge",
+  dedupByText?: boolean
+): Promise<TodosData> {
+  return invoke<TodosData>("apply_import_todos_cmd", { data, mode, dedupByText });
+}
+
+export async function readTextFile(path: string): Promise<string> {
+  return invoke<string>("read_text_file_cmd", { path });
+}
+
 export async function writeTextFile(path: string, content: string): Promise<void> {
   return invoke<void>("write_text_file_cmd", { path, content });
 }
@@ -142,6 +154,17 @@ export async function pickJsonImportDialog(): Promise<string | null> {
       multiple: false,
       title: "选择要导入的 JSON 备份文件",
       filters: [{ name: "JSON 备份文件", extensions: ["json"] }],
+    });
+    return typeof selected === "string" ? selected : null;
+  });
+}
+
+export async function pickMarkdownImportDialog(): Promise<string | null> {
+  return withDialogGuard(async () => {
+    const selected = await open({
+      multiple: false,
+      title: "选择要导入的 Markdown 文件",
+      filters: [{ name: "Markdown 文件", extensions: ["md", "markdown", "txt"] }],
     });
     return typeof selected === "string" ? selected : null;
   });
